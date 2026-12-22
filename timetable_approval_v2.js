@@ -87,4 +87,45 @@ function approvalRecord(bus, uid) {
     going:structuredClone(draft.going), return:structuredClone(draft.return),
     approvedBy:uid};
 }
-module.exports={evaluate,fingerprint,approvalRecord};
+// Informational only: same fare function used by the actual segment writer and preview.
+// This is configuration validation, NOT inventory migration or production authorization.
+function segmentConfiguration({bus,seatDocs}) {
+  const {segmentFare}=require('./segment-original.cjs');
+  const blockers=[];
+  const stops=orderedBusStops(bus);
+  const approved=bus?.routeTimingLiveV2 != null;
+  const timetable=approved?{...bus,routeTimingDraftV2:bus.routeTimingLiveV2}:bus;
+  if(!stops) blockers.push('Invalid route stops.');
+  if(!approved) blockers.push('Live timetable not approved.');
+  for(const reverse of [false,true]) {
+    const v=validateDirection(timetable,reverse);
+    if(!v.ok) blockers.push(`${reverse?'Return':'Going'}: ${v.error}`);
+  }
+  if(bus?.manualBookingClosed===true) blockers.push('Manual booking closure.');
+  if(bus?.migrationDemoOnly===true) blockers.push('Demo-only bus.');
+  const templates=Array.isArray(seatDocs)?seatDocs:[];
+  const types=new Set(), byId=new Map();
+  let activeSeats=0;
+  if(templates.length<1||templates.length>60) blockers.push('Invalid seat layout size.');
+  for(const t of templates) {
+    if(!t||typeof t.id!=='string'||!/^[A-Za-z0-9_-]{1,100}$/.test(t.id)||t.id!==t.seatId||byId.has(t.id)||!['seater','sleeper'].includes(t.seatType)) {
+      blockers.push('Invalid seat template identity or type.'); continue;
+    }
+    byId.set(t.id,t); types.add(t.seatType);
+    if(t.blocked!==true&&String(t.status??'').toLowerCase()!=='blocked') activeSeats++;
+  }
+  if(!activeSeats) blockers.push('No active seats.');
+  for(const t of byId.values()) if(t.pairSeatId) {
+    const pair=byId.get(t.pairSeatId);
+    if(!pair||pair.id===t.id||pair.pairSeatId!==t.id) blockers.push(`Invalid seat pair: ${t.id}`);
+  }
+  let farePairsChecked=0, farePairsMissing=0;
+  if(stops) for(const seatType of types) for(const from of stops) for(const to of stops) if(from!==to) {
+    farePairsChecked++;
+    try { segmentFare(bus,{seatType},{from,to}); }
+    catch(_) { farePairsMissing++; if(farePairsMissing<=50) blockers.push(`Exact ${seatType} fare missing or invalid: ${from} -> ${to}`); }
+  }
+  if(farePairsMissing>50) blockers.push(`${farePairsMissing-50} additional fare errors.`);
+  return {configurationReady:blockers.length===0,approvedTimetable:approved,activeSeats,farePairsChecked,farePairsMissing,blockers,readOnly:true,productionActivated:false,inventoryChecked:false,paymentChecked:false};
+}
+module.exports={evaluate,fingerprint,approvalRecord,segmentConfiguration};

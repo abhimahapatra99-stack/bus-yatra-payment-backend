@@ -2,18 +2,22 @@ const express = require("express");
 const cors = require("cors");
 const Razorpay = require("razorpay");
 const crypto = require("crypto");
+const c13Matches = require('./c13-seat.cjs');
 const fs = require("fs");
 const { validateDirection: validateRouteTimingDraft, previewBoarding: previewDraftBoarding } = require("./route_timing_review");
 const { overnightBookingEnabled, validLocalServiceDate, resolveApprovedBoarding, boardingAtIsClosed } = require("./overnight_booking_core");
-const { evaluate: evaluateTimetableApproval, fingerprint: timetableFingerprint, approvalRecord } = require("./timetable_approval_v2");
+const { evaluate: evaluateTimetableApproval, fingerprint: timetableFingerprint, approvalRecord, segmentConfiguration } = require("./timetable_approval_v2");
 
 const { initializeApp, getApps, cert } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
 const { getFirestore, FieldValue, Timestamp } = require("firebase-admin/firestore");
 require("dotenv").config();
 
+const bookingDomain = require('./booking-domain.cjs');
 const app = express();
-app.use(cors());
+const browserOriginPolicy = require("./http-origin-policy.cjs").create();
+app.use(browserOriginPolicy.gate);
+app.use(cors(browserOriginPolicy.corsOptions));
 
 // The webhook needs the EXACT raw payload to verify Razorpay's signature.
 // Register before express.json(). Set RAZORPAY_WEBHOOK_SECRET in Render and
@@ -61,7 +65,7 @@ app.post("/razorpay-webhook", express.raw({ type: "application/json", limit: "10
     if (outcomeStatus === 200 && outcome?.bookingSaved === true) {
       return res.json({ success: true, bookingConfirmed: true });
     }
-    if (outcomeStatus === 202 && outcome?.paymentReview === true) {
+    if (outcomeStatus === 202 && outcome?.paymentReview === true && outcome.reviewPersisted === true) {
       // Review record was persisted; do not deliver a double booking.
       console.error("Webhook captured payment needs review:", orderId);
       return res.json({ success: true, paymentReview: true });
@@ -74,6 +78,20 @@ app.post("/razorpay-webhook", express.raw({ type: "application/json", limit: "10
   }
 });
 
+function segmentRehearsalClock(){const raw=process.env.ORIGINAL_SEGMENT_REHEARSAL_NOW||'2099-01-01T00:00:00+05:30';if(!/^2099-/.test(raw)||!Number.isFinite(Date.parse(raw)))throw Error('Invalid demo clock');return Date.parse(raw);}
+// Separate test webhook; legacy live webhook remains unchanged.
+app.post('/segment-rehearsal/test-webhook', express.raw({type:'application/json',limit:'100kb'}), async (req,res)=>{
+ try {
+  if(process.env.ORIGINAL_SEGMENT_PAYMENT_REHEARSAL_ENABLED!=='true')return res.status(503).json({success:false});
+  const adapter=require('./segment-razorpay-test.cjs');
+  if(!Buffer.isBuffer(req.body)||!adapter.signature(process.env.SEGMENT_RAZORPAY_TEST_WEBHOOK_SECRET,req.body,req.headers['x-razorpay-signature']))return res.status(400).json({success:false});
+  const gateway=adapter.create(db);
+  const out=await gateway.webhook(req.body,req.headers['x-razorpay-signature'],(uid,bid)=>require('./segment-original.cjs').service(db,{gateway,now:segmentRehearsalClock,superAdminUids:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean)}).payment.transition(uid,bid,'capture'));
+  return res.json({success:true,...out});
+ } catch (_) {return res.status(503).json({success:false});}
+});
+// Candidate raw-body route: the same hard-closed release gate protects this.
+app.post('/v2/segment/webhook',(req,res,next)=>{res.setHeader('Cache-Control','no-store');if(!segmentReleaseReady())return res.status(503).json({success:false,code:'SEGMENT_NOT_RELEASED'});return next();},express.raw({type:'application/json',limit:'100kb'}),async(req,res)=>{try{if(!segmentReleaseReady())return res.status(503).json({success:false});const out=await segmentServices().gateway.reconcileWebhook(req.body,req.headers['x-razorpay-signature']);if(['unmatched','refund_review'].includes(out.state))return res.status(503).json({success:false});return res.json({success:true});}catch{return res.status(503).json({success:false});}});
 app.use(express.json({ limit: "100kb" }));
 
 const firebaseServiceAccountPath =
@@ -408,13 +426,14 @@ async function requireFirebaseUser(req, res, next) {
     const match = /^Bearer\s+(.+)$/i.exec(header);
     if (!match) return res.status(401).json({ success: false, message: "Please sign in again and retry." });
     req.firebaseUser = await auth.verifyIdToken(match[1], true);
+    if (req.firebaseUser.firebase?.sign_in_provider === 'phone') return res.status(403).json({success:false,message:'Use email and password to sign in.'});
     return next();
   } catch (error) {
     return res.status(401).json({ success: false, message: "Your login session is invalid or expired. Please sign in again." });
   }
 }
 
-app.get("/", (_req, res) => res.json({ success: true, message: "Bus Yatra Payment Backend is running", firebaseConfigured: Boolean(db && auth), razorpayConfigured: Boolean(razorpay), ticketVerificationConfigured: Boolean(process.env.TICKET_VERIFY_SECRET && process.env.TICKET_VERIFY_SECRET.length >= 32), tripScheduleEnforced: tripScheduleEnforced() }));
+app.get("/", (_req, res) => res.json({ success: true, message: "Bus Yatra Payment Backend is running", firebaseConfigured: Boolean(db && auth), razorpayConfigured: Boolean(razorpay), ticketVerificationConfigured: ticketServiceReady(), tripScheduleEnforced: tripScheduleEnforced() }));
 
 // ---------------------------------------------------------------------------
 // BUS YATRA VERIFIED E-TICKET - read-only endpoints.
@@ -422,10 +441,10 @@ app.get("/", (_req, res) => res.json({ success: true, message: "Bus Yatra Paymen
 // Configure TICKET_VERIFY_SECRET (32+ strong random chars) in Render.
 // ---------------------------------------------------------------------------
 const TICKET_VERIFY_SECRET = process.env.TICKET_VERIFY_SECRET || "";
-const TICKET_VERIFY_BASE = (process.env.TICKET_VERIFY_BASE_URL ||
-  "https://bus-yatra-payment-backend-1.onrender.com").replace(/\/+$/, "");
-const ticketServiceReady = () => Boolean(db && auth && TICKET_VERIFY_SECRET.length >= 32);
-const ticketIdValid = (id) => typeof id === "string" && /^[A-Za-z0-9_-]{3,80}$/.test(id);
+const ticketUrlPolicy = require("./ticket-url-policy.cjs");
+const TICKET_VERIFY_BASE = ticketUrlPolicy.configuredOrigin(process.env.TICKET_VERIFY_BASE_URL);
+const ticketServiceReady = () => Boolean(db && auth && TICKET_VERIFY_BASE && TICKET_VERIFY_SECRET.length >= 32);
+const ticketIdValid = ticketUrlPolicy.validId;
 function signedTicketToken(bookingId) {
   return crypto.createHmac("sha256", TICKET_VERIFY_SECRET)
     .update(`bus-yatra-ticket-v1:${bookingId}`, "utf8")
@@ -443,30 +462,42 @@ function ticketDate(booking) {
   if (!date) return "Date not available";
   return new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }).format(date);
 }
-function ticketIsValid(booking) {
-  return booking && String(booking.status || "").toLowerCase() === "confirmed" &&
-    String(booking.paymentStatus || "").toLowerCase() === "paid";
-}
+const { ticketIsValid } = require("./ticket-eligibility.cjs");
+const { bookingContact, storedContact } = require("./booking-contact.cjs");
 
 // Customer requests an e-ticket package using their Firebase ID token.
 // Return only the data required to render THEIR confirmed ticket.
-app.post("/ticket-package", requireFirebaseUser, async (req, res) => {
+app.post(["/ticket-package", "/staff/ticket-package"], requireFirebaseUser, async (req, res) => {
   res.set("Cache-Control", "no-store");
   try {
     if (!ticketServiceReady()) {
       return res.status(503).json({ success: false, message: "Ticket verification is not configured. Contact support before downloading." });
     }
-    const bookingId = cleanString(req.body?.bookingId, 80);
+    const bookingId = req.body?.bookingId;
     if (!ticketIdValid(bookingId)) {
       return res.status(400).json({ success: false, message: "Invalid booking ID." });
     }
-    const snap = await db.collection("bookings").doc(bookingId).get();
-    // Do not reveal whether another customer's booking exists.
-    if (!snap.exists || snap.data()?.userId !== req.firebaseUser.uid) {
-      return res.status(404).json({ success: false, message: "Ticket not found for this account." });
+    let b;
+    if (req.path === "/staff/ticket-package") {
+      try {
+        if (process.env.FIRESTORE_EMULATOR_HOST || process.env.FIREBASE_AUTH_EMULATOR_HOST) throw Error("Live staff tickets disabled in emulator");
+        b = await require('./staff-ticket.cjs').staffTicket(db, req.firebaseUser, bookingId, {
+          ...counterOptions,
+          ticketEnabled:()=>process.env.ORIGINAL_STAFF_TICKET_ENABLED==='true',
+          boardingEnabled:()=>process.env.ORIGINAL_BOARDING_ENABLED==='true',
+          superAdminUids:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean),
+        });
+      } catch (_) {
+        return res.status(404).json({success:false,message:"Paid staff ticket unavailable for this account."});
+      }
+    } else {
+      const snap = await db.collection("bookings").doc(bookingId).get();
+      if (!snap.exists || snap.data()?.userId !== req.firebaseUser.uid) {
+        return res.status(404).json({ success: false, message: "Ticket not found for this account." });
+      }
+      b = snap.data();
     }
-    const b = snap.data();
-    if (!ticketIsValid(b)) {
+    if (!ticketIsValid(b, bookingId)) {
       return res.status(409).json({ success: false, message: "Only paid, confirmed bookings have a valid ticket." });
     }
     const seatIds = Array.isArray(b.selectedSeats) ? b.selectedSeats.map((x) => String(x)) : [];
@@ -492,7 +523,7 @@ app.post("/ticket-package", requireFirebaseUser, async (req, res) => {
       console.error("Ticket layout unavailable:", layoutError.message);
       // A ticket remains downloadable even if the seat layout cannot load.
     }
-    const verifyUrl = `${TICKET_VERIFY_BASE}/ticket-verify?id=${encodeURIComponent(bookingId)}&token=${signedTicketToken(bookingId)}`;
+    const verifyUrl = ticketUrlPolicy.verificationUrl(TICKET_VERIFY_BASE, bookingId, signedTicketToken(bookingId));
     return res.json({
       success: true,
       verifyUrl,
@@ -506,8 +537,7 @@ app.post("/ticket-package", requireFirebaseUser, async (req, res) => {
         departureTime: String(b.departureTime || ""), arrivalTime: String(b.arrivalTime || ""),
         passengerName: String(b.passengerName || ""),
         gender: String(b.gender || ""),
-        mobile: String(b.mobile || ""),
-        email: String(b.email || ""),
+        ...storedContact(b),
         seats: seatIds,
         total: Number(b.total) || 0,
         paymentMethod: String(b.paymentMethod || ""),
@@ -528,15 +558,15 @@ app.get("/ticket-verify", async (req, res) => {
   const page = (title, message, color, details = "") => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Bus Yatra Ticket Verification</title><style>body{margin:0;background:#fff3f3;font-family:Arial,sans-serif;color:#232323;padding:28px}.panel{max-width:520px;margin:30px auto;background:white;border-radius:20px;box-shadow:0 8px 25px #0001;padding:24px}.brand{background:#ba0d1e;color:white;padding:18px;border-radius:13px;font-size:25px;font-weight:800}h1{font-size:24px;color:${color}}p{line-height:1.6}dl{display:grid;grid-template-columns:120px 1fr;gap:12px}dt{color:#666}dd{margin:0;font-weight:bold}.note{color:#666;font-size:12px}</style></head><body><main class="panel"><div class="brand">BUS YATRA</div><h1>${htmlEscape(title)}</h1><p>${htmlEscape(message)}</p>${details}<p class="note">Live verification from Bus Yatra. Always compare booking details with the passenger's ticket.</p></main></body></html>`;
   try {
     if (!ticketServiceReady()) return res.status(503).send(page("Verification unavailable", "Ticket verification is temporarily unavailable.", "#b45309"));
-    const id = cleanString(req.query.id, 80);
-    const token = cleanString(req.query.token, 100);
-    if (!ticketIdValid(id) || !safeEqualHex(signedTicketToken(id), token)) {
+    const parsedTicketQuery = ticketUrlPolicy.parseQuery(req.query);
+    if (!parsedTicketQuery || !safeEqualHex(signedTicketToken(parsedTicketQuery.id), parsedTicketQuery.token)) {
       return res.status(400).send(page("INVALID TICKET", "The ticket QR is invalid or has been modified.", "#b91c1c"));
     }
+    const id = parsedTicketQuery.id;
     const snap = await db.collection("bookings").doc(id).get();
     if (!snap.exists) return res.status(404).send(page("INVALID TICKET", "Booking does not exist.", "#b91c1c"));
     const b = snap.data();
-    const valid = ticketIsValid(b);
+    const valid = ticketIsValid(b, id);
     const detailRows = [
       ["Booking ID", id],
       ["Bus", b.busName],
@@ -568,10 +598,10 @@ app.get("/release-status", (_req, res) => {
   res.set("Cache-Control", "no-store, max-age=0");
   return res.json({
     success: true,
-    release: "phase8-12-prelaunch-rc1",
+    release: "by-combined-review-15m", seatHoldMinutes: 15,
     firebaseConfigured: Boolean(db && auth),
     razorpayConfigured: Boolean(razorpay),
-    ticketVerificationConfigured: Boolean(process.env.TICKET_VERIFY_SECRET && process.env.TICKET_VERIFY_SECRET.length >= 32),
+    ticketVerificationConfigured: ticketServiceReady(),
     timetableApprovalEnabled: process.env.TIMETABLE_APPROVAL_ENABLED === "true",
     overnightBookingEnabled: overnightBookingEnabled(),
     tripScheduleEnforced: tripScheduleEnforced(),
@@ -729,13 +759,13 @@ app.post("/admin/timetable-approval-v2", requireFirebaseUser, async (req, res) =
         return:returnSnap.exists?returnSnap.data():null};
       const bus=busSnap.data();
       const check=evaluateTimetableApproval({bus,busId,seatDocs:seats,journeys,dates});
-      return {bus,check,token:timetableFingerprint({bus,seats,journeys,dates})};
+      return {bus,check,seats:seatSnap.docs.map(d=>({...d.data(),id:d.id})),token:timetableFingerprint({bus,seats,journeys,dates})};
     };
     if (!commit) {
       const state=await readState(ref=>ref.get());
       if (!state) return res.status(404).json({success:false,message:"Bus not found."});
       return res.json({success:true,approvalReady:state.check.ok,
-        ...state.check,reviewToken:state.token,approvalGateEnabled:process.env.TIMETABLE_APPROVAL_ENABLED === 'true',
+        ...state.check,segmentConfiguration:segmentConfiguration({bus:state.bus,seatDocs:state.seats}),reviewToken:state.token,approvalGateEnabled:process.env.TIMETABLE_APPROVAL_ENABLED === 'true',
         activated:false,readOnly:true});
     }
     const token=typeof body.reviewToken === 'string' ? body.reviewToken : '';
@@ -799,6 +829,7 @@ app.post("/admin/trip-schedule", requireFirebaseUser, async (req, res) => {
     }
     await db.runTransaction(async tx => {
       const snap = await tx.get(tripRef);
+      require('./inventory-mode.cjs').assertLegacyWritable(snap.exists ? snap.data() : null);
       if (status !== "scheduled" && snap.exists && snap.data().salesStarted === true) {
         throw new Error("Sales have already started for this trip. Contact support to cancel an existing service safely.");
       }
@@ -893,6 +924,7 @@ app.post("/admin/trip-schedules/bulk", requireFirebaseUser, async (req, res) => 
       for (const item of plan) {
         const ref = db.collection("journeys").doc(item.key);
         const parent = await tx.get(ref);
+        require('./inventory-mode.cjs').assertLegacyWritable(parent.exists ? parent.data() : null);
         let activeSeatCount = 0;
         if (item.status === "not_running") {
           const occupied = await tx.get(ref.collection("seats")
@@ -948,6 +980,7 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
     const body = req.body || {};
     const bookingId = cleanString(body.bookingId, 40);
     const busId = cleanString(body.busId, 150);
+    if (!bookingDomain.customerOrderIdAllowed(bookingId) || bookingDomain.isFixtureBus(busId)) return res.status(400).json({ success: false, message: "Invalid booking reference for online checkout." });
     const from = cleanString(body.from, 100); const to = cleanString(body.to, 100);
     const journeyDateString = cleanString(body.journeyDate, 10);
     const journeyDate = parseDate(journeyDateString);
@@ -955,7 +988,9 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
     const isReturnTrip = body.isReturnTrip === true;
     const gender = cleanString(body.gender, 20).toLowerCase();
     const passengerName = cleanString(body.passengerName, 150);
-    const mobile = cleanString(body.mobile, 30);
+    const contact = bookingContact(body);
+    if (!contact) return res.status(400).json({ success: false, message: "Enter a valid passenger mobile number and email address." });
+    const { mobile, email } = contact;
     const selectedSeats = Array.isArray(body.selectedSeats) ? [...new Set(body.selectedSeats.map((s) => cleanString(s, 40)).filter(Boolean))] : [];
     if (!bookingId || !busId || !from || !to || !journeyDate || !passengerName || !mobile || !["female", "male", "other"].includes(gender) || !selectedSeats.length || selectedSeats.length > 10) {
       return res.status(400).json({ success: false, message: "Booking details are incomplete or invalid." });
@@ -965,6 +1000,7 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
     const busSnap = await busRef.get();
     if (!busSnap.exists) return res.status(400).json({ success: false, message: "Selected bus was not found." });
     const bus = busSnap.data();
+    if (bookingDomain.isFixtureBus(busId, bus)) return res.status(409).json({ success: false, message: "Test bus is not eligible for customer checkout." });
     // Never trust isReturnTrip supplied by the browser. Derive its true value
     // from the immutable ordered stop sequence on the bus document.
     const route = canonicalRouteDirection(bus, from, to);
@@ -1045,15 +1081,24 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
     }
     const holdExpiresAt = Timestamp.fromDate(new Date(Date.now() + 15 * 60 * 1000));
     const bookingRef = db.collection("bookings").doc(bookingId);
-    reservationContext = { bookingId, userId: req.firebaseUser.uid, journeyKey, selectedSeats, protectedSeatIds };
+    reservationContext = { bookingId, userId: req.firebaseUser.uid, journeyKey, selectedSeats, protectedSeatIds, holdExpiresAt };
 
     // Atomically claim all requested seats before creating the gateway order.
     await db.runTransaction(async (tx) => {
       const existingBooking = await tx.get(bookingRef);
       if (existingBooking.exists) throw new Error("This booking ID has already been used. Please retry checkout.");
+      const domainBusSnap = await tx.get(busRef);
+      if (!domainBusSnap.exists || bookingDomain.isFixtureBus(busId, domainBusSnap.data())) throw new Error("Bus is not eligible for customer checkout.");
       const tripScheduleSnap = await tx.get(tripScheduleRef);
+      require('./inventory-mode.cjs').assertLegacyWritable(tripScheduleSnap.exists ? tripScheduleSnap.data() : null);
       if ((tripScheduleEnforced() || boardingContext) && (!tripScheduleSnap.exists || !isPublishedTrip(tripScheduleSnap.data()))) {
         throw new Error("No bus service is published for this date. Payment has not started.");
+      }
+      if (process.env.COUNTER_SERVER_V1_ENABLED === "true") {
+        await require('./shared-inventory.cjs').assertOnlineClaim({tx,busRef,bus,tripScheduleSnap,journeySeatsRef,
+          publicRef:id=>publicSeatRef(journeyKey,id),selectedSeats,protectedSeatIds,gender,fareBySeat,
+          fareFor:(fresh,t)=>routeFareFor(fresh,from,to,String(t.seatType||"seater").toLowerCase()==="sleeper"),
+          closed:fresh=>bookingClosedForPassenger(fresh,journeyDate,isReturnTrip,boardingContext?.boardingAt)});
       }
       const selectedSnaps = {};
       const pairSnaps = {};
@@ -1063,8 +1108,21 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
       for (const id of protectedSeatIds) {
         pairSnaps[id] = await tx.get(journeySeatsRef.doc(id));
       }
+      // Expiration alone does not establish that an order is safe to replace.
+      for (const id of [...selectedSeats, ...protectedSeatIds]) {
+        const privateRow = selectedSnaps[id] || pairSnaps[id];
+        const publicRow = await tx.get(publicSeatRef(journeyKey, id));
+        for (const snap of [privateRow, publicRow]) {
+          if (!snap.exists) continue;
+          const row = snap.data();
+          if (String(row.status || '').trim().toLowerCase() === 'pendingpayment' ||
+              ['seatLink','bookingId','protectedByBookingId','holdBookingId','holdUserId','holdExpiresAt','holdAttemptId'].some(k=>row[k]!=null))
+            throw Error('Seat payment status pending. Please choose another seat.');
+        }
+      }
       for (const id of selectedSeats) {
         const current = selectedSnaps[id].exists ? selectedSnaps[id].data() : {};
+        if (current.serverCounterVersion === 1) throw new Error("Seat controlled by counter booking; choose another seat.");
         const status = String(current.status || "available").toLowerCase();
         if (["booked", "blocked"].includes(status) || (status === "pendingpayment" && holdIsActive(current)) || ((status === "femaleonly" || current.femaleOnly === true) && gender !== "female" && !isExpiredTemporaryHold(current))) {
           throw new Error(`Seat ${id} was just taken by another customer or is unavailable. Please select again.`);
@@ -1075,30 +1133,33 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
       }
       for (const id of protectedSeatIds) {
         const current = pairSnaps[id].exists ? pairSnaps[id].data() : {};
+        if (current.serverCounterVersion === 1) throw new Error("Paired seat controlled by counter booking.");
         const status = String(current.status || "available").toLowerCase();
         if (["booked", "blocked"].includes(status) || ((status === "femaleonly" || current.femaleOnly === true) && !isExpiredTemporaryHold(current)) || (status === "pendingpayment" && holdIsActive(current))) {
           throw new Error(`A paired seat (${id}) is no longer available. Please select seats again.`);
         }
       }
       for (const id of selectedSeats) {
+        const seatLink = crypto.randomBytes(16).toString('hex');
         tx.set(journeySeatsRef.doc(id), {
-          seatId: id, status: "pendingPayment", holdBookingId: bookingId, holdUserId: req.firebaseUser.uid,
+          seatId: id, seatLink, status: "pendingPayment", holdBookingId: bookingId, holdUserId: req.firebaseUser.uid,
           holdExpiresAt, femaleOnly: FieldValue.delete(), protectedByBookingId: FieldValue.delete(),
           busId, journeyDate: Timestamp.fromDate(journeyDate),
         }, { merge: true });
         tx.set(publicSeatRef(journeyKey, id), {
-          seatId: id, status: "pendingPayment", holdExpiresAt, updatedAt: FieldValue.serverTimestamp(),
+          seatId: id, seatLink, status: "pendingPayment", holdExpiresAt, updatedAt: FieldValue.serverTimestamp(),
           femaleOnly: FieldValue.delete(),
         }, { merge: true });
       }
       for (const id of protectedSeatIds) {
+        const seatLink = crypto.randomBytes(16).toString('hex');
         tx.set(journeySeatsRef.doc(id), {
-          seatId: id, status: "femaleOnly", femaleOnly: true, protectedByBookingId: bookingId,
+          seatId: id, seatLink, status: "femaleOnly", femaleOnly: true, protectedByBookingId: bookingId,
           holdBookingId: bookingId, holdUserId: req.firebaseUser.uid, holdExpiresAt, busId,
           journeyDate: Timestamp.fromDate(journeyDate),
         }, { merge: true });
         tx.set(publicSeatRef(journeyKey, id), {
-          seatId: id, status: "femaleOnly", femaleOnly: true, holdExpiresAt,
+          seatId: id, seatLink, status: "femaleOnly", femaleOnly: true, holdExpiresAt,
           updatedAt: FieldValue.serverTimestamp(),
         }, { merge: true });
       }
@@ -1109,7 +1170,7 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
     reservationCreated = true;
 
 // Razorpay Orders API has no documented expire_by parameter.
-// The 15-minute seat hold is enforced by Firestore during verification.
+// The 10-minute seat hold is enforced by Firestore during verification.
 // Important: an order may still be paid after that hold expires;
 // such a captured payment goes to manual reconciliation, never an unverified booking.
 const order = await razorpay.orders.create({
@@ -1123,6 +1184,7 @@ createdGatewayOrder = order;
 
 await db.collection("razorpay_orders").doc(order.id).set({
   orderId: order.id,
+  seatLinkVersion: 1,
   bookingId,
   userId: req.firebaseUser.uid,
   amount: order.amount,
@@ -1146,7 +1208,7 @@ await db.collection("razorpay_orders").doc(order.id).set({
   } : {}),
   passengerName,
   mobile,
-  email: cleanString(req.firebaseUser.email || body.email, 200),
+  email,
   gender,
 
   selectedSeats,
@@ -1197,15 +1259,26 @@ await db.collection("razorpay_orders").doc(order.id).set({
       try {
         const journeySeatsRef = db.collection("journeys").doc(reservationContext.journeyKey).collection("seats");
         await db.runTransaction(async (tx) => {
+          const migrationParent = await tx.get(db.collection("journeys").doc(reservationContext.journeyKey));
+          require('./inventory-mode.cjs').assertLegacyWritable(migrationParent.exists ? migrationParent.data() : null);
           const refs = [...reservationContext.selectedSeats, ...reservationContext.protectedSeatIds].map((id) => journeySeatsRef.doc(id));
-          const snaps = [];
-          for (const ref of refs) snaps.push(await tx.get(ref));
-          refs.forEach((ref, i) => {
-            if (snaps[i].exists && snaps[i].data().holdBookingId === reservationContext.bookingId) {
-              tx.set(ref, { status: "available", femaleOnly: FieldValue.delete(), protectedByBookingId: FieldValue.delete(), holdBookingId: FieldValue.delete(), holdUserId: FieldValue.delete(), holdExpiresAt: FieldValue.delete() }, { merge: true });
-              tx.set(publicSeatRef(reservationContext.journeyKey, refs[i].id), { status: "available", femaleOnly: FieldValue.delete(), holdExpiresAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+          const rows = [];
+          for (const ref of refs) {
+            const pub = publicSeatRef(reservationContext.journeyKey, ref.id);
+            const c = (await tx.get(ref)).data();
+            const p = (await tx.get(pub)).data();
+            if (!c13Matches(c,p,ref.id,reservationContext,reservationContext.protectedSeatIds.includes(ref.id)) ||
+                !bookingDomain.ownsTemporaryHold(c,reservationContext)) {
+              throw Error('Checkout seat ownership changed. Review the complete reservation.');
             }
-          });
+            rows.push([ref,pub]);
+          }
+          for (const [ref,pub] of rows) {
+            tx.set(ref, {status:'available', seatLink:FieldValue.delete(), femaleOnly:FieldValue.delete(),
+              protectedByBookingId:FieldValue.delete(), holdBookingId:FieldValue.delete(),
+              holdUserId:FieldValue.delete(), holdExpiresAt:FieldValue.delete()}, {merge:true});
+            tx.set(pub, {seatId:ref.id,status:'available',updatedAt:FieldValue.serverTimestamp()});
+          }
         });
       } catch (releaseError) {
         console.error("Could not release failed checkout reservation:", releaseError.message);
@@ -1256,6 +1329,8 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
         return res.status(403).json({ success: false, message: "This payment belongs to another account." });
       }
 
+      if (!bookingDomain.legacyPaymentRecordAllowed(recoveryOrder)) return res.status(409).json({ success: false, bookingSaved: false, message: "Payment requires its original booking workflow. Do not pay again." });
+
       // Always check the gateway, including when the user's web callback was
       // lost or the order is already marked paid in Firestore.
       const [gatewayOrder, attempts] = await Promise.all([
@@ -1280,6 +1355,16 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
           return res.status(202).json({ success: false, paymentReview: true,
             bookingSaved: false, orderId,
             message: "Payment is processing or needs review. Do not pay again; check its status shortly." });
+        }
+        // Expiry evaluation is deliberately restricted to the isolated emulator.
+        if (!holdIsActive(recoveryOrder) &&
+            process.env.GCLOUD_PROJECT === 'demo-busyatra-combined' &&
+            db.projectId === 'demo-busyatra-combined' &&
+            process.env.FIRESTORE_EMULATOR_HOST === '127.0.0.1:18789') {
+          const decision = await require('./group-release.cjs')(db,recoveryOrder,{gatewayOrder,attempts},require('./inventory-mode.cjs').assertLegacyWritable);
+          const released = ['released','already released'].includes(decision);
+          return res.status(202).json({paymentReview:true,bookingSaved:false,mayRetry:false,holdReleased:released,
+            message:released?'Seat hold ended. Check payment status before paying again.':'Payment needs review. Do not retry.'});
         }
         const mayRetry = recoveryOrder.status === "created" && holdIsActive(recoveryOrder);
         return res.status(200).json({ success: false, status: "unpaid", bookingSaved: false,
@@ -1341,6 +1426,8 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
       });
     }
 
+    if (!bookingDomain.legacyPaymentRecordAllowed(savedOrder)) return res.status(409).json({ success: false, bookingSaved: false, message: "Payment requires its original booking workflow. Do not pay again." });
+
     // Idempotent success: same payment must already have a saved booking.
     if (savedOrder.status === "paid" && savedOrder.paymentId === paymentId) {
       const existing = await db.collection("bookings")
@@ -1348,6 +1435,7 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
 
       if (
         existing.exists &&
+        bookingDomain.legacyBookingAllowed(existing.data(), savedOrder.bookingId) &&
         existing.data().status === "confirmed" &&
         existing.data().razorpayPaymentId === paymentId
       ) {
@@ -1440,7 +1528,10 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
         throw new Error("Payment order record not found.");
       }
 
+      if (currentOrderSnap.data().localHoldReleased === true)
+        throw Error('Late capture after local release. Reconcile without issuing ticket.');
       const currentOrder = currentOrderSnap.data();
+      if (!bookingDomain.legacyPaymentRecordAllowed(currentOrder)) throw new Error("Payment workflow changed; reconciliation required.");
 
       // Concurrent duplicate request: only accept if booking really exists.
       if (
@@ -1451,6 +1542,7 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
 
         if (
           existing.exists &&
+          bookingDomain.legacyBookingAllowed(existing.data(), savedOrder.bookingId) &&
           existing.data().status === "confirmed" &&
           existing.data().razorpayPaymentId === paymentId
         ) {
@@ -1482,6 +1574,7 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
         throw new Error("Bus departure has passed or booking has closed.");
       }
       const scheduleSnap = await tx.get(db.collection("journeys").doc(savedOrder.journeyKey));
+      require('./inventory-mode.cjs').assertLegacyWritable(scheduleSnap.exists ? scheduleSnap.data() : null);
       // Honor orders created while the operator was still in legacy setup mode;
       // otherwise enabling enforcement mid-checkout could strand captured funds.
       const orderRequiresSchedule = savedOrder.scheduleRequiredAtOrder === true;
@@ -1500,6 +1593,13 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
 
       for (const id of pairIds) {
         pairJourneySnaps[id] = await tx.get(journeySeatsRef.doc(id));
+      }
+      for (const [ids, snapshots, paired] of [[seatIds,selectedJourneySnaps,false],[pairIds,pairJourneySnaps,true]]) {
+        for (const id of ids) {
+          const pub = await tx.get(publicSeatRef(savedOrder.journeyKey,id));
+          if (!c13Matches(snapshots[id].data(),pub.data(),id,savedOrder,paired))
+            throw Error('Seat ownership changed. Payment requires reconciliation.');
+        }
       }
 
       // A captured payment may arrive after hold expiry. Confirm only when
@@ -1565,15 +1665,15 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
       tx.set(bookingRef, {
         bookingId: savedOrder.bookingId,
         bookingType: "online",
+        seatLinkVersion: 1,
         userId: savedOrder.userId,
-        email: savedOrder.email || "",
+        ...storedContact(savedOrder),
         busId: savedOrder.busId,
         busName: savedOrder.busName,
         from: savedOrder.from,
         to: savedOrder.to,
         isReturnTrip: savedOrder.isReturnTrip === true,
         passengerName: savedOrder.passengerName,
-        mobile: savedOrder.mobile,
         gender: savedOrder.gender,
         selectedSeats: seatIds,
         protectedSeatIds: pairIds,
@@ -1690,30 +1790,43 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
       };
 
       try {
-        await db.collection("payment_recovery").doc(orderId).set({
-          ...reviewData,
-          createdAt: FieldValue.serverTimestamp(),
-        }, { merge: true });
-
-        await db.collection("razorpay_orders").doc(orderId).set({
-          paymentCaptured: true,
-          paymentId,
-          paymentReview: true,
-          bookingSaved: false,
-          recoveryStatus: "needs_review",
-          recoveryReason: cleanString(error.message, 500),
-          updatedAt: FieldValue.serverTimestamp(),
-        }, { merge: true });
+        // Commit once. Do not re-open a resolved review on replay.
+        await db.runTransaction(async tx=>{
+          const orderRef=db.doc("razorpay_orders/"+orderId);
+          const reviewRef=db.doc("payment_recovery/"+orderId);
+          const watchRef=db.doc("expiry_watch/"+orderId);
+          const current=(await tx.get(orderRef)).data();
+          const prior=(await tx.get(reviewRef)).data();
+          const watch=(await tx.get(watchRef)).data();
+          if(!current || current.orderId!==orderId || !paymentId ||
+             current.status!=="created" || current.verified!==false || current.bookingSaved ||
+             current.amount!==savedOrder.amount || current.currency!=="INR" ||
+             !["userId","bookingId","journeyKey","busId"].every(k=>current[k]&&current[k]===savedOrder[k]) ||
+             JSON.stringify(current.selectedSeats)!==JSON.stringify(savedOrder.selectedSeats) ||
+             (current.paymentId && current.paymentId!==paymentId))
+            throw Error("Review identity conflict");
+          const late=current.localHoldReleased===true;
+          if(late && (!watch||watch.orderId!==orderId||watch.bookingId!==current.bookingId))
+            throw Error("Missing or changed release record");
+          if(prior){
+            if(prior.orderId===orderId && prior.paymentId===paymentId && prior.bookingId===current.bookingId &&
+               prior.userId===current.userId && current.paymentId===paymentId && current.paymentCaptured===true &&
+               (!late || (watch.paymentId===paymentId && watch.state==="capture_recorded")))return;
+            throw Error("Existing recovery needs reconciliation");
+          }
+          if(current.recoveryStatus || current.paymentCaptured || current.paymentReview ||
+             (late && watch.state!=="monitor_late_payment")) throw Error("Inconsistent recovery state");
+          tx.create(reviewRef,{...reviewData,createdAt:FieldValue.serverTimestamp()});
+          tx.update(orderRef,{paymentCaptured:true,paymentId,paymentReview:true,bookingSaved:false,
+             recoveryStatus:"needs_review",recoveryReason:reviewData.reason,updatedAt:FieldValue.serverTimestamp()});
+          if(late)tx.update(watchRef,{state:"capture_recorded",paymentId,updatedAt:FieldValue.serverTimestamp()});
+        });
       } catch (recoveryError) {
-        console.error(
-          "CRITICAL: Could not persist payment recovery record:",
-          recoveryError.message
-        );
+        return res.status(503).json({success:false,bookingSaved:false,paymentReview:true,
+          reviewPersisted:false,message:"Payment needs review. Do not pay again."});
       }
-
       return res.status(202).json({
-        success: false,
-        verified: true,
+        success:false, verified:true, reviewPersisted:true,
         bookingSaved: false,
         paymentReview: true,
         bookingId: savedOrder.bookingId || "",
@@ -1738,65 +1851,8 @@ app.post("/reconcile-payment", requireFirebaseUser, (req, res) =>
   verifyCapturedPaymentAndBook(req, res, true));
 
 // One-time admin migration: copy only safe availability fields from legacy journey seats.
-app.post("/admin/migrate-seat-status", requireFirebaseUser, async (req, res) => {
-  try {
-    if (!db || !auth) return res.status(503).json({ success: false, message: "Database service is not configured." });
-    const userSnap = await db.collection("users").doc(req.firebaseUser.uid).get();
-    if (!userSnap.exists || userSnap.data().role !== "admin") return res.status(403).json({ success: false, message: "Admin access required." });
-    const pageSize = 300;
-    let cursor = null;
-    let migrated = 0;
-    while (true) {
-      let query = db.collectionGroup("seats").orderBy("__name__").limit(pageSize);
-      if (cursor) query = query.startAfter(cursor);
-      const page = await query.get();
-      if (page.empty) break;
-      const batch = db.batch();
-      let batchCount = 0;
-      for (const doc of page.docs) {
-        const path = doc.ref.path.split("/");
-        if (path.length !== 4 || path[0] !== "journeys" || path[2] !== "seats") continue;
-        const data = doc.data();
-        const expiredHold = isExpiredTemporaryHold(data);
-        let status = String(data.status || "available");
-        if (expiredHold) status = "available";
-        const publicRef = db.collection("journeys").doc(path[1]).collection("seat_status").doc(path[3]);
-        const publicData = { seatId: path[3], status, updatedAt: FieldValue.serverTimestamp() };
-        if (expiredHold) {
-          // Repair both copies so an expired temporary hold cannot remain stale
-          // in the canonical journey-seat record after migration.
-          batch.set(doc.ref, {
-            status: "available",
-            femaleOnly: FieldValue.delete(),
-            protectedByBookingId: FieldValue.delete(),
-            holdBookingId: FieldValue.delete(),
-            holdUserId: FieldValue.delete(),
-            holdExpiresAt: FieldValue.delete(),
-          }, { merge: true });
-          batch.set(publicRef, {
-            seatId: path[3], status: "available", femaleOnly: FieldValue.delete(),
-            holdExpiresAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp(),
-          }, { merge: true });
-          batchCount++;
-          continue;
-        }
-        if (status.toLowerCase() === "femaleonly" && data.femaleOnly === true) publicData.femaleOnly = true;
-        else publicData.femaleOnly = FieldValue.delete();
-        if (status.toLowerCase() === "pendingpayment" && holdIsActive(data)) publicData.holdExpiresAt = data.holdExpiresAt;
-        else publicData.holdExpiresAt = FieldValue.delete();
-        batch.set(publicRef, publicData, { merge: true });
-        batchCount++;
-      }
-      if (batchCount) { await batch.commit(); migrated += batchCount; }
-      cursor = page.docs[page.docs.length - 1];
-      if (page.size < pageSize) break;
-    }
-    return res.status(200).json({ success: true, migrated, message: "Public seat availability migration completed." });
-  } catch (error) {
-    console.error("Seat status migration failed:", error.message);
-    return res.status(500).json({ success: false, message: "Seat status migration failed." });
-  }
-});
+require('./service.cjs').register(app,db,auth);
+app.post("/admin/migrate-seat-status", requireFirebaseUser, async (_req,res) => res.status(409).json({success:false,message:"Legacy bulk seat migration disabled in guarded candidate."}));
 
 // Returns an estimate only. It neither cancels a booking nor starts a refund.
 app.post("/cancellation-quote", requireFirebaseUser, async (req, res) => {
@@ -1813,6 +1869,7 @@ app.post("/cancellation-quote", requireFirebaseUser, async (req, res) => {
     if (booking.userId !== req.firebaseUser.uid && !isAdmin) {
       return res.status(403).json({ success: false, message: "Cannot access this booking." });
     }
+    if (!bookingDomain.legacyBookingAllowed(booking, bookingId)) return res.status(409).json({ success: false, message: "Use the original segment booking workflow." });
     if (String(booking.status || "").toLowerCase() !== "confirmed") {
       return res.status(409).json({ success: false, message: "Only confirmed bookings can be cancelled." });
     }
@@ -1861,9 +1918,11 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
       const bookingSnap = await tx.get(bookingRef);
       if (!bookingSnap.exists) throw new Error("Booking not found.");
       const booking = bookingSnap.data();
+      if (booking.serverCounterVersion === 1) throw new Error("Use server counter cancellation.");
       const userSnap = await tx.get(db.collection("users").doc(req.firebaseUser.uid));
       const isAdmin = userSnap.exists && userSnap.data().role === "admin";
       if (booking.userId !== req.firebaseUser.uid && !isAdmin) throw new Error("You cannot cancel this booking.");
+      if (!bookingDomain.legacyBookingAllowed(booking, bookingId)) throw new Error("Use the original segment booking workflow.");
       const refundSnap = await tx.get(refundRef);
       if (String(booking.status || "").toLowerCase() === "cancelled") {
         return { alreadyCancelled: true, refundStatus: refundSnap.exists ? refundSnap.data().status : "not_created", refundAmountPaise: refundSnap.exists ? refundSnap.data().refundAmountPaise : 0 };
@@ -1882,6 +1941,9 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
         ? booking.journeyDateString
         : new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
       const journeyKey = journeyKeyFor(busId, yyyy, booking.isReturnTrip === true);
+      if (booking.journeyKey != null && booking.journeyKey !== journeyKey) throw new Error("Booking journey evidence mismatch. Contact support.");
+      const migrationParent = await tx.get(db.collection("journeys").doc(journeyKey));
+      require('./inventory-mode.cjs').assertLegacyWritable(migrationParent.exists ? migrationParent.data() : null);
       const seatCollection = db.collection("journeys").doc(journeyKey).collection("seats");
       const selected = Array.isArray(booking.selectedSeats) ? booking.selectedSeats.map((x) => cleanString(x, 40)).filter(Boolean) : [];
       const protectedIds = Array.isArray(booking.protectedSeatIds) ? booking.protectedSeatIds.map((x) => cleanString(x, 40)).filter(Boolean) : [];
@@ -1889,6 +1951,21 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
       const refs = ids.map((id) => seatCollection.doc(id));
       const seatSnaps = [];
       for (const ref of refs) seatSnaps.push(await tx.get(ref));
+      if (!selected.length || ids.length !== selected.length + protectedIds.length) throw Error('Invalid cancellation seat list.');
+      if (booking.bookingType === 'online' && booking.seatLinkVersion == null) {
+        await require('./legacy-paid.cjs')(tx,db,booking,bookingId,journeyKey,selected,protectedIds,seatSnaps);
+      } else {
+        for (const [i,id] of ids.entries()) {
+          const p = (await tx.get(publicSeatRef(journeyKey,id))).data(), c = seatSnaps[i].data();
+          if (booking.bookingType === 'online') {
+            if (booking.seatLinkVersion !== 1 || !c13Matches(c,p,id,{bookingId},protectedIds.includes(id),true))
+              throw Error('Seat ownership changed. Cancellation requires review.');
+          } else if (c?.bookingType === 'online' || [c,p].some(row =>
+            ['seatLink','holdUserId','holdBookingId','holdAttemptId','holdExpiresAt'].some(k=>row?.[k]!=null))) {
+            throw Error('Seat reserved. Cancellation requires review.');
+          }
+        }
+      }
 
       const quote = cancellationQuoteFor(booking, bus, date);
       const { paymentId, paidAmountPaise, onlinePaid, departure,
@@ -1897,6 +1974,8 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
       // Preserve the app's existing rule: customers cannot cancel after departure; admin may override.
       if (!isAdmin && bookingClosedForPassenger(bus, date, booking.isReturnTrip === true, booking.boardingAt)) throw new Error("Cancellation is closed because the bus has departed or booking is manually closed.");
 
+      const restoredPairs = await require('./pair-policy.cjs').context(db,tx,'journeys/'+journeyKey)
+        .restore({...booking,selectedSeats:selected,protectedSeatIds:protectedIds},FieldValue.serverTimestamp());
       tx.update(bookingRef, {
         status: "cancelled", cancelledAt: FieldValue.serverTimestamp(),
         refundStatus, refundAmountPaise, refundPercentage,
@@ -1913,14 +1992,14 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
         });
       }
       refs.forEach((ref, i) => {
-        if (!seatSnaps[i].exists) return;
+        if (!seatSnaps[i].exists || restoredPairs.has(ids[i])) return;
         const seat = seatSnaps[i].data();
         if (selected.includes(ids[i]) && String(seat.status || "").toLowerCase() === "booked" && seat.bookingId === bookingId) {
-          tx.set(ref, { status: "available", bookingId: FieldValue.delete(), bookingType: FieldValue.delete(), femaleOnly: FieldValue.delete(), protectedByBookingId: FieldValue.delete(), customerName: FieldValue.delete(), customerMobile: FieldValue.delete(), gender: FieldValue.delete(), femaleBooked: FieldValue.delete(), paymentMethod: FieldValue.delete(), paymentStatus: FieldValue.delete(), razorpayPaymentId: FieldValue.delete(), journeyDate: FieldValue.delete(), createdAt: FieldValue.delete() }, { merge: true });
-          tx.set(publicSeatRef(journeyKey, ids[i]), { seatId: ids[i], status: "available", femaleOnly: FieldValue.delete(), holdExpiresAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+          tx.set(ref, { status: "available", seatLink: FieldValue.delete(), bookingId: FieldValue.delete(), bookingType: FieldValue.delete(), femaleOnly: FieldValue.delete(), protectedByBookingId: FieldValue.delete(), customerName: FieldValue.delete(), customerMobile: FieldValue.delete(), gender: FieldValue.delete(), femaleBooked: FieldValue.delete(), paymentMethod: FieldValue.delete(), paymentStatus: FieldValue.delete(), razorpayPaymentId: FieldValue.delete(), journeyDate: FieldValue.delete(), createdAt: FieldValue.delete() }, { merge: true });
+          tx.set(publicSeatRef(journeyKey, ids[i]), { seatId: ids[i], status: "available", seatLink: FieldValue.delete(), femaleOnly: FieldValue.delete(), holdExpiresAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
         } else if (protectedIds.includes(ids[i]) && String(seat.status || "").toLowerCase() === "femaleonly" && seat.protectedByBookingId === bookingId) {
-          tx.set(ref, { status: "available", femaleOnly: FieldValue.delete(), protectedByBookingId: FieldValue.delete(), bookingType: FieldValue.delete(), busId: FieldValue.delete(), journeyDate: FieldValue.delete(), createdAt: FieldValue.delete() }, { merge: true });
-          tx.set(publicSeatRef(journeyKey, ids[i]), { seatId: ids[i], status: "available", femaleOnly: FieldValue.delete(), holdExpiresAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+          tx.set(ref, { status: "available", seatLink: FieldValue.delete(), femaleOnly: FieldValue.delete(), protectedByBookingId: FieldValue.delete(), bookingType: FieldValue.delete(), busId: FieldValue.delete(), journeyDate: FieldValue.delete(), createdAt: FieldValue.delete() }, { merge: true });
+          tx.set(publicSeatRef(journeyKey, ids[i]), { seatId: ids[i], status: "available", seatLink: FieldValue.delete(), femaleOnly: FieldValue.delete(), holdExpiresAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
         }
       });
       return { alreadyCancelled: false, refundStatus, refundAmountPaise, paymentId, refundPercentage };
@@ -1983,6 +2062,7 @@ app.post("/refund-status", requireFirebaseUser, async (req, res) => {
     if (booking.userId !== req.firebaseUser.uid && !isAdmin) {
       return res.status(403).json({ success: false, message: "Cannot access this booking." });
     }
+    if (!bookingDomain.legacyBookingAllowed(booking, bookingId)) return res.status(409).json({ success: false, message: "Use the original segment booking workflow." });
     if (String(booking.status || "").toLowerCase() !== "cancelled") {
       return res.status(409).json({ success: false, message: "Booking is not cancelled." });
     }
@@ -2053,4 +2133,30 @@ app.post("/refund-status", requireFirebaseUser, async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
+const counterOptions={db,authMiddleware:requireFirebaseUser,enabled:()=>process.env.COUNTER_SERVER_V1_ENABLED==='true',agentEnabled:()=>process.env.AGENT_SERVER_V1_ENABLED==='true',ownerEnabled:()=>process.env.ORIGINAL_OWNER_COUNTER_ENABLED==='true',scheduleRequired:tripScheduleEnforced,overnight:overnightBookingEnabled};
+require('./counter-writer.cjs').register(app,counterOptions);
+require('./agent-read.cjs').register(app,counterOptions);
+require('./cash-request.cjs').register(app,counterOptions);
+require('./original-accounting.cjs').register(app,{db,authMiddleware:requireFirebaseUser,enabled:()=>process.env.ORIGINAL_ACCOUNTING_ENABLED==='true',superAdminUids:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean)});
+require('./original-boarding.cjs').register(app,{...counterOptions,enabled:()=>process.env.ORIGINAL_BOARDING_ENABLED==='true',counterEnabled:counterOptions.enabled,superAdminUids:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean)});
+require('./staff-management.cjs').register(app,{db,authMiddleware:requireFirebaseUser,enabled:()=>process.env.ORIGINAL_STAFF_MANAGEMENT_ENABLED==='true',superAdminUids:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean),identity:uid=>auth.getUser(uid)});
+require('./staff-directory.cjs').register(app,{db,authMiddleware:requireFirebaseUser,enabled:()=>process.env.ORIGINAL_STAFF_MANAGEMENT_ENABLED==='true',superAdminUids:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean),identity:uid=>auth.getUser(uid)});
+require('./original-chart.cjs').register(app,{db,authMiddleware:requireFirebaseUser,enabled:()=>process.env.ORIGINAL_STAFF_CHART_ENABLED==='true',superAdminUids:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean)});
+require('./segment-cutover-preview.cjs').register(app,{db,authMiddleware:requireFirebaseUser,enabled:()=>process.env.SEGMENT_CUTOVER_PREVIEW_ENABLED==='true',superAdminUids:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean)});
+require('./segment-original.cjs').registerPreview(app,{db,authMiddleware:requireFirebaseUser,enabled:()=>process.env.ORIGINAL_SEGMENT_PREVIEW_ENABLED==='true'});
+require('./segment-original.cjs').registerCash(app,{db,authMiddleware:requireFirebaseUser,enabled:()=>process.env.ORIGINAL_SEGMENT_CASH_REHEARSAL_ENABLED==='true',superAdminUids:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean)});
+require('./segment-payment-http.cjs').register(app,{db,authMiddleware:requireFirebaseUser,enabled:()=>process.env.ORIGINAL_SEGMENT_PAYMENT_REHEARSAL_ENABLED==='true',gatewayEnabled:()=>process.env.ORIGINAL_SEGMENT_FIXTURE_GATEWAY_ENABLED==='true',testGatewayEnabled:()=>process.env.ORIGINAL_SEGMENT_RAZORPAY_TEST_ENABLED==='true',superAdminUids:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean),now:segmentRehearsalClock});
+require('./segment-rehearsal-ticket.cjs').register(app,{db,authMiddleware:requireFirebaseUser,enabled:()=>process.env.ORIGINAL_SEGMENT_PAYMENT_REHEARSAL_ENABLED==='true'&&process.env.ORIGINAL_SEGMENT_TICKET_REHEARSAL_ENABLED==='true',secret:()=>process.env.SEGMENT_REHEARSAL_TICKET_SECRET||'',now:segmentRehearsalClock,superAdminUids:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean)});
+// Production-format segment HTTP contract is intentionally closed in this release.
+// Do not replace this gate with a client or environment flag before full cutover approval.
+// Batch 1 candidate: a real service factory, intentionally not authorized for production.
+const segmentReleaseReady=()=>false;
+const segmentDispatch=require('./segment-inventory-dispatch.cjs');
+const segmentApprovedJourneys=()=>segmentDispatch.configuredApprovedJourneys();
+const segmentServices=()=>require('./segment-production-batch1.cjs').compose(db,{releaseReady:segmentReleaseReady,approvedJourney:segmentApprovedJourneys,superAdminUids:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean)});
+segmentDispatch.register(app,{db,authMiddleware:requireFirebaseUser,releaseReady:segmentReleaseReady,approvedJourney:segmentApprovedJourneys});
+require('./segment-production-http.cjs').register(app,{authMiddleware:requireFirebaseUser,releaseReady:segmentReleaseReady,services:segmentServices});
+require('./segment-production-batch1.cjs').registerReads(app,{authMiddleware:requireFirebaseUser,releaseReady:segmentReleaseReady,services:segmentServices});
+require('./settlement-allocation-read.cjs').register(app,{authMiddleware:requireFirebaseUser,releaseReady:segmentReleaseReady,services:segmentServices});
 app.listen(PORT, () => console.log(`Bus Yatra backend running on port ${PORT}`));
+

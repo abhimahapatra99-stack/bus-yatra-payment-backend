@@ -1,0 +1,48 @@
+'use strict';
+// Real Razorpay TEST API only. Synthetic inventory and receipt remain non-production.
+const crypto=require('node:crypto');
+const {path:paymentPath}=require('./segment-payment-core.cjs');
+const base='partner_private/control/segment_test_gateway/';
+const orderRef=id=>base+'order_'+id, reverseRef=id=>base+'reverse_'+id, refundRef=id=>base+'refund_'+id;
+const validBid=id=>typeof id==='string'&&/^SP_[a-f0-9]{32}$/.test(id);
+const validId=(v,p)=>typeof v==='string'&&new RegExp('^'+p+'_[A-Za-z0-9]{1,70}$').test(v);
+const requireOk=(x,m)=>{if(!x)throw Error(m);};
+function guard(db,env=process.env){requireOk(env.ORIGINAL_SEGMENT_RAZORPAY_TEST_ENABLED==='true'&&env.ORIGINAL_SEGMENT_FIXTURE_GATEWAY_ENABLED!=='true'&&db?.projectId==='demo-busyatra-m34'&&env.GCLOUD_PROJECT==='demo-busyatra-m34'&&env.FIRESTORE_EMULATOR_HOST==='127.0.0.1:18789'&&env.FIREBASE_AUTH_EMULATOR_HOST==='127.0.0.1:19099','Test gateway requires dedicated emulator and exclusive flag');requireOk(/^rzp_test_[A-Za-z0-9]+$/.test(env.SEGMENT_RAZORPAY_TEST_KEY_ID||'')&&typeof env.SEGMENT_RAZORPAY_TEST_KEY_SECRET==='string'&&env.SEGMENT_RAZORPAY_TEST_KEY_SECRET.length>=8,'Test credentials required');}
+function signature(secret,raw,sig){if(typeof secret!=='string'||!secret||typeof sig!=='string'||!(/^[0-9a-f]{64}$/i.test(sig)))return false;const expected=crypto.createHmac('sha256',secret).update(raw).digest();return crypto.timingSafeEqual(expected,Buffer.from(sig,'hex'));}
+function transport(env){return async(method,endpoint,body,headers={})=>{const res=await fetch('https://api.razorpay.com/v1'+endpoint,{method,redirect:'error',signal:AbortSignal.timeout(12000),headers:{Authorization:'Basic '+Buffer.from(env.SEGMENT_RAZORPAY_TEST_KEY_ID+':'+env.SEGMENT_RAZORPAY_TEST_KEY_SECRET).toString('base64'),'Content-Type':'application/json',...headers},...(body?{body:JSON.stringify(body)}:{})});if(!res.ok)throw Error('Test gateway request uncertain or denied');return res.json();};}
+function create(db,{env=process.env,request=transport(env)}={}){
+ const ready=()=>guard(db,env),get=async ref=>(await db.doc(ref).get()).data();
+ const pay=async bid=>{ready();requireOk(validBid(bid),'Invalid booking');const p=await get(paymentPath(bid));requireOk(p?.bookingId===bid&&p.channel==='online'&&Number.isSafeInteger(p.split?.farePaise)&&p.split.farePaise>0&&p.orderId==='demo_order_'+bid,'Invalid payment record');return p;};
+ const validateOrder=(o,bid,amount)=>requireOk(validId(o?.id,'order')&&o.receipt===bid&&o.amount===amount&&o.currency==='INR'&&['created','attempted','paid'].includes(o.status),'Order evidence mismatch');
+ async function checkout(uid,bid){const p=await pay(bid);requireOk(p.actorUid===uid&&p.state==='pending','Checkout denied');const amount=p.split.farePaise,ref=db.doc(orderRef(bid));
+ const claim=await db.runTransaction(async tx=>{const ps=(await tx.get(db.doc(paymentPath(bid)))).data(),s=(await tx.get(ref)).data();requireOk(ps?.actorUid===uid&&ps.state==='pending'&&ps.split.farePaise===amount,'State changed');if(s){requireOk(s.uid===uid&&s.amount===amount&&s.keyId===env.SEGMENT_RAZORPAY_TEST_KEY_ID,'Order journal mismatch');return s;}const record={uid,amount,keyId:env.SEGMENT_RAZORPAY_TEST_KEY_ID,status:'creating'};tx.create(ref,record);return {...record,newClaim:true};});
+ let o;if(claim.status==='ready'){requireOk(validId(claim.orderId,'order'),'Order journal mismatch');o=await request('GET','/orders/'+claim.orderId);requireOk(o?.id===claim.orderId,'Order ID mismatch');}else if(claim.newClaim){o=await request('POST','/orders',{amount,currency:'INR',receipt:bid,partial_payment:false});validateOrder(o,bid,amount);await db.runTransaction(async tx=>{const s=(await tx.get(ref)).data(),r=(await tx.get(db.doc(reverseRef(o.id)))).data();requireOk(s?.status==='creating'&&s.uid===uid&&!r,'Order journal conflict');tx.set(ref,{uid,amount,keyId:env.SEGMENT_RAZORPAY_TEST_KEY_ID,status:'ready',orderId:o.id});tx.create(db.doc(reverseRef(o.id)),{bid,uid});});}else throw Error('Order creation uncertain; manual review required; never create a second order');
+ validateOrder(o,bid,amount);requireOk(o.status!=='paid','Already paid; recover status');return {key:env.SEGMENT_RAZORPAY_TEST_KEY_ID,order_id:o.id,amount,currency:'INR',name:'Bus Yatra TEST',description:'Synthetic trip - no travel authorization'};}
+ async function order(logical){ready();const bid=String(logical).replace(/^demo_order_/,'');const p=await pay(bid),j=await get(orderRef(bid));if(!j||j.status!=='ready')return null;requireOk(j.uid===p.actorUid&&j.amount===p.split.farePaise&&j.keyId===env.SEGMENT_RAZORPAY_TEST_KEY_ID&&validId(j.orderId,'order'),'Order journal mismatch');const o=await request('GET','/orders/'+j.orderId);validateOrder(o,bid,j.amount);requireOk(o.id===j.orderId,'Order ID mismatch');if(o.status!=='paid'||o.amount_paid!==j.amount)return null;const list=await request('GET','/orders/'+j.orderId+'/payments');const captured=(list.items||[]).filter(x=>x.status==='captured');if(captured.length!==1)return null;const id=captured[0].id;requireOk(validId(id,'pay'),'Invalid payment ID');const x=await request('GET','/payments/'+id);requireOk(x.id===id&&x.order_id===j.orderId&&x.amount===j.amount&&x.currency==='INR'&&x.status==='captured'&&x.captured===true,'Capture evidence mismatch');return {orderId:logical,paymentId:'demo_payment_rzp_'+id,amountPaise:j.amount,currency:'INR',state:'captured'};}
+ async function refundFor(bid){
+  const p=await pay(bid);requireOk(['refund_requested','refunded'].includes(p.state)&&Number.isSafeInteger(p.refundPaise)&&p.refundPaise>0&&p.refundPaise<=p.split.farePaise,'Refund not approved');
+  const id=String(p.capture?.paymentId).replace(/^demo_payment_rzp_/,'');requireOk(validId(id,'pay')&&p.capture.paymentId==='demo_payment_rzp_'+id,'Not a test gateway capture');
+  const j=await get(orderRef(bid));requireOk(j?.status==='ready'&&j.uid===p.actorUid&&j.keyId===env.SEGMENT_RAZORPAY_TEST_KEY_ID&&j.amount===p.split.farePaise&&validId(j.orderId,'order'),'Refund journal mismatch');
+  const x=await request('GET','/payments/'+id);requireOk(x.id===id&&x.order_id===j.orderId&&x.amount===j.amount&&x.currency==='INR'&&x.status==='captured','Refund payment mismatch');
+  const receipt='R_'+bid,ref=db.doc(refundRef(bid)),expected={bid,uid:p.actorUid,keyId:j.keyId,orderId:j.orderId,paymentId:id,amount:p.refundPaise,receipt};
+  const matchesClaim=c=>c&&Object.entries(expected).every(([k,v])=>c[k]===v)&&['creating','ready'].includes(c.status)&&(c.status==='creating'?!c.refundId:validId(c.refundId,'rfnd'));
+  const checkCurrent=ps=>requireOk(ps?.actorUid===p.actorUid&&ps.bookingId===bid&&ps.channel==='online'&&ps.orderId===p.orderId&&ps.split?.farePaise===p.split.farePaise&&ps.refundPaise===p.refundPaise&&ps.capture?.paymentId===p.capture.paymentId&&['refund_requested','refunded'].includes(ps.state),'Refund approval changed');
+  const list=await request('GET','/payments/'+id+'/refunds?count=100');requireOk(Array.isArray(list.items)&&list.items.length<100,'Refund history requires review');
+  const matches=list.items.filter(r=>r.receipt===receipt);requireOk(matches.length<=1&&!list.items.some(r=>r.receipt!==receipt),'Unexpected refund requires review');let r=matches[0];
+  if(!r){
+   // A durable transaction claim precedes the external POST. A lost response
+   // with empty provider history requires review, not another refund request.
+   const claimed=await db.runTransaction(async tx=>{const ps=(await tx.get(db.doc(paymentPath(bid)))).data(),c=(await tx.get(ref)).data();checkCurrent(ps);if(c){requireOk(matchesClaim(c),'Refund claim mismatch');return false;}requireOk(ps.state==='refund_requested','Refund evidence missing');tx.create(ref,{...expected,status:'creating'});return true;});
+   requireOk(claimed,'Refund creation uncertain or in progress; review or recover existing refund');
+   r=await request('POST','/payments/'+id+'/refund',{amount:p.refundPaise,receipt,speed:'normal'},{'X-Refund-Idempotency':receipt});
+  }
+  requireOk(validId(r?.id,'rfnd')&&r.payment_id===id&&r.amount===p.refundPaise&&r.currency==='INR'&&r.receipt===receipt,'Refund evidence mismatch');requireOk(['pending','processed'].includes(r.status),'Refund requires review');
+  // Existing pre-upgrade refunds can be recovered, but a bound refund ID
+  // can never be replaced by another provider result.
+  await db.runTransaction(async tx=>{const ps=(await tx.get(db.doc(paymentPath(bid)))).data(),c=(await tx.get(ref)).data();checkCurrent(ps);if(c)requireOk(matchesClaim(c)&&(!c.refundId||c.refundId===r.id),'Refund claim mismatch');const next={...expected,status:'ready',refundId:r.id};if(c)tx.set(ref,next);else tx.create(ref,next);});
+  return {paymentId:p.capture.paymentId,refundId:'demo_refund_rzp_'+r.id,amountPaise:p.refundPaise,currency:'INR',state:r.status};
+ }
+ async function webhook(raw,sig,transition){ready();requireOk(Buffer.isBuffer(raw)&&signature(env.SEGMENT_RAZORPAY_TEST_WEBHOOK_SECRET,raw,sig),'Invalid test webhook signature');const ev=JSON.parse(raw);if(!['payment.captured','order.paid'].includes(ev.event))return {ignored:true};const id=ev.event==='order.paid'?ev.payload?.order?.entity?.id:ev.payload?.payment?.entity?.order_id;requireOk(validId(id,'order'),'Invalid webhook order');const r=await get(reverseRef(id));if(!r)return {ignored:true};const p=await pay(r.bid);requireOk(p.actorUid===r.uid,'Webhook journal mismatch');if(['refund_requested','refunded','cancelled_no_refund'].includes(p.state))return {ignored:true};return transition(r.uid,r.bid);}
+ return {checkout,order,refundFor,webhook};
+}
+module.exports={create,guard,signature};
