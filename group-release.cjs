@@ -1,5 +1,5 @@
 'use strict';
-// Emulator-only policy experiment. No production credentials or network adapter.
+// Background checks must still own the lease inside the transaction.
 // Expire a LOCAL lease only. Payment can still arrive. No gateway finality implied.
 const {isDeepStrictEqual:eq}=require('node:util');
 const ms=x=>x instanceof Date?x.getTime():x?.toMillis?.();
@@ -9,6 +9,12 @@ async function reconcile(db,order,evidence,legacy){
    async function get(k){const s=await tx.get(db.doc(k));return s.exists?s.data():null}
    const o=await get(key);
    if(!o||o.orderId!==order.orderId||!/^order_[a-zA-Z0-9]+$/.test(o.orderId))return 'review';
+   if(evidence.lease){
+     evidence.guard();
+     if(o.holdLease!==evidence.lease||ms(o.holdCheckAt)<=Date.now()||!Number.isFinite(ms(o.holdCheckAt))||
+        o.seatLinkVersion!==1||!require('./booking-domain.cjs').legacyPaymentRecordAllowed(o)||
+        ms(o.holdStartedAt)!==ms(order.holdStartedAt)||ms(o.holdStartedAt)+900000!==ms(o.holdExpiresAt))return 'review';
+   }
    if(o.localHoldReleased===true)return 'already released';
    if(o.paymentReview||o.recoveryStatus||o.bookingSaved||o.status!=='created'||o.verified!==false||o.paymentCaptured||o.paymentId||o.razorpayPaymentId||
       o.amount!==order.amount||o.currency!=='INR'||!Number.isSafeInteger(o.amount)||o.amount<=0||!['male','female','other'].includes(o.gender)||o.gender!==order.gender||o.busId!==order.busId||o.journeyDate!==order.journeyDate||o.isReturnTrip!==order.isReturnTrip||
@@ -18,8 +24,9 @@ async function reconcile(db,order,evidence,legacy){
    if(ms(o.holdExpiresAt)>Date.now())return 'active';
    const {gatewayOrder:g,attempts:r}=evidence;
    if(!g||!r||g.id!==o.orderId||g.receipt!==o.bookingId||g.currency!==o.currency||
-      g.amount!==o.amount||g.amount_paid!==0||g.amount_due!==o.amount||g.status!=='attempted'||
-      !Array.isArray(r.items)||!r.items.length||r.count!==r.items.length||g.attempts!==r.count||
+      g.amount!==o.amount||g.amount_paid!==0||g.amount_due!==o.amount||!Array.isArray(r.items)||
+      !(g.status==='attempted'&&r.items.length>0||
+        evidence.lease&&g.status==='created'&&g.attempts===0&&r.entity==='collection'&&r.items.length===0)||r.count!==r.items.length||g.attempts!==r.count||
       r.items.some(x=>!x||!/^pay_[A-Za-z0-9]+$/.test(x.id)||x.order_id!==o.orderId||
          x.status!=='failed'||x.captured!==false||x.currency!=='INR'||x.amount!==o.amount)||
       new Set(r.items.map(x=>x.id)).size!==r.count)return 'review';

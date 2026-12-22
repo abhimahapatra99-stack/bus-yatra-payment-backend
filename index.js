@@ -599,7 +599,7 @@ app.get("/release-status", (_req, res) => {
   return res.json({
     success: true,
     release: "by-combined-review-15m", seatHoldMinutes: 15,
-    firebaseConfigured: Boolean(db && auth),
+    firebaseConfigured: Boolean(db && auth), holdWorkerEnabled: Boolean(holdRuntime),
     razorpayConfigured: Boolean(razorpay),
     ticketVerificationConfigured: ticketServiceReady(),
     timetableApprovalEnabled: process.env.TIMETABLE_APPROVAL_ENABLED === "true",
@@ -1079,7 +1079,8 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
         if (!["booked", "blocked"].includes(pairStatus) && !(pairStatus === "pendingpayment" && holdIsActive(pair)) && !((pairStatus === "femaleonly" || pair.femaleOnly === true) && !isExpiredTemporaryHold(pair))) protectedSeatIds.push(pairId);
       }
     }
-    const holdExpiresAt = Timestamp.fromDate(new Date(Date.now() + 15 * 60 * 1000));
+    const holdStartedAt = Timestamp.now();
+    const holdExpiresAt = Timestamp.fromMillis(holdStartedAt.toMillis() + 15 * 60 * 1000);
     const bookingRef = db.collection("bookings").doc(bookingId);
     reservationContext = { bookingId, userId: req.firebaseUser.uid, journeyKey, selectedSeats, protectedSeatIds, holdExpiresAt };
 
@@ -1170,7 +1171,7 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
     reservationCreated = true;
 
 // Razorpay Orders API has no documented expire_by parameter.
-// The 10-minute seat hold is enforced by Firestore during verification.
+// The worker checks new, enrolled holds after 15 minutes.
 // Important: an order may still be paid after that hold expires;
 // such a captured payment goes to manual reconciliation, never an unverified booking.
 const order = await razorpay.orders.create({
@@ -1222,7 +1223,7 @@ await db.collection("razorpay_orders").doc(order.id).set({
     ? boardingContext.dropoffTime : cleanString(bus.arrivalTime, 50),
 
   holdExpiresAt,
-
+  ...(holdRuntime ? {holdCheckAt:holdExpiresAt,holdStartedAt} : {}),
   createdAt: FieldValue.serverTimestamp(),
 });
 
@@ -1365,6 +1366,11 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
           const released = ['released','already released'].includes(decision);
           return res.status(202).json({paymentReview:true,bookingSaved:false,mayRetry:false,holdReleased:released,
             message:released?'Seat hold ended. Check payment status before paying again.':'Payment needs review. Do not retry.'});
+        }
+        if (recoveryOrder.localHoldReleased === true || (!holdIsActive(recoveryOrder) && recoveryOrder.holdStartedAt)) {
+          return res.status(202).json({ success:false, bookingSaved:false, paymentReview:true, mayRetry:false,
+            holdReleased: recoveryOrder.localHoldReleased === true,
+            message:"Hold expired. Check payment status before paying again." });
         }
         const mayRetry = recoveryOrder.status === "created" && holdIsActive(recoveryOrder);
         return res.status(200).json({ success: false, status: "unpaid", bookingSaved: false,
@@ -2158,5 +2164,7 @@ segmentDispatch.register(app,{db,authMiddleware:requireFirebaseUser,releaseReady
 require('./segment-production-http.cjs').register(app,{authMiddleware:requireFirebaseUser,releaseReady:segmentReleaseReady,services:segmentServices});
 require('./segment-production-batch1.cjs').registerReads(app,{authMiddleware:requireFirebaseUser,releaseReady:segmentReleaseReady,services:segmentServices});
 require('./settlement-allocation-read.cjs').register(app,{authMiddleware:requireFirebaseUser,releaseReady:segmentReleaseReady,services:segmentServices});
+const holdRuntime=require('./hold-runtime.cjs').configure(db,auth);
+if(holdRuntime)holdRuntime.start();
 app.listen(PORT, () => console.log(`Bus Yatra backend running on port ${PORT}`));
 
