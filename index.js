@@ -496,6 +496,104 @@ function ticketDate(booking) {
   if (!date) return "Date not available";
   return new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }).format(date);
 }
+// Bus Yatra | staging ticket details v1
+const byTicketTools = (() => {
+// seatId is a storage key. Coordinates, not the old numeric suffix, control the display.
+function windowLabels(payload) {
+ const {width,seats}=JSON.parse(payload);
+ if(![3,4].includes(width)||!Array.isArray(seats)||!seats.length)throw Error('Missing seat layout');
+ const rows=new Map(),labels=new Map(),used=new Set();
+ for(const [id,deck,row,col] of seats){
+   if(!['upper','lower'].includes(deck)||!Number.isInteger(row)||row<0||row>40||
+     !Number.isInteger(col)||col<0||col>=width||!/^[-_A-Za-z0-9]+$/.test(id)||used.has(id))
+     throw Error('Invalid seat coordinate');
+   used.add(id);
+   const key=deck+'/'+row;
+   if(!rows.has(key))rows.set(key,{deck,row,cols:new Map()});
+   const cols=rows.get(key).cols;
+   if(cols.has(col))throw Error('Duplicate seat position');
+   cols.set(col,id);
+ }
+ for(const {deck,row,cols} of rows.values()){
+   const order=[...cols.keys()].sort((a,b)=>b-a);
+   const prefix=deck==='upper'?'SL':'S';
+   for(const [rank,pos] of order.entries()){
+     // A single last berth (SL10) stays at the driver window, with empty slots left.
+     const slot=width-1-rank;
+     labels.set(cols.get(pos),[prefix+(row*width+rank+1),slot]);
+   }
+ }
+ return JSON.stringify(Object.fromEntries(labels));
+}
+ const staging=()=>db?.projectId==='bus-yatra-staging' &&
+   auth?.app?.options?.projectId===db.projectId && process.env.BUSYATRA_HOLD_PROJECT_ID===db.projectId &&
+   process.env.RAZORPAY_KEY_ID?.startsWith('rzp_test_') && ticketServiceReady() &&
+   TICKET_VERIFY_BASE==='https://bus-yatra-payment-backend.onrender.com';
+ const privatePath='partner_private/control/';
+ const key=x=>typeof x==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(x);
+ const enabled=x=>x&&x.disabled!==true&&x.revoked!==true&&x.active!==false&&!x.revokedAt;
+ const fail=code=>{throw Object.assign(Error('Ticket details unavailable'),{ticketCode:code})};
+ const dto=d=>({registration:d?.registration||'',conductorPhone:d?.conductorPhone||'',revision:d?.revision||0});
+ const details=id=>db.doc(privatePath+'ticket_bus_details/'+id);
+ async function edit(user,q,save){
+   if(!staging())fail(503);
+   const uid=user?.uid,id=q?.busId;
+   if(!key(uid)||user.firebase?.sign_in_provider!=='password')fail(403);
+   if(!key(id)||Object.keys(q).sort().join(',')!==(save?'busId,conductorPhone,registration,revision':'busId'))fail(400);
+   return db.runTransaction(async tx=>{
+     const get=async path=>(await tx.get(db.doc(path))).data();
+     const u=await get('users/'+uid), m=await get('partner_access/'+uid);
+     if(!enabled(u))fail(403);
+     const superuser=u.role==='admin'&&!m&&String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).includes(uid);
+     if(!superuser){
+       if(u.role!=='customer'||!enabled(m)||m.uid!==uid||m.kind!=='owner'||m.active!==true||!key(m.ownerId))fail(403);
+       const map=await get(privatePath+'bus_mappings/'+id),owner=await get(privatePath+'operators/'+m.ownerId);
+       if(!enabled(map)||map.busId!==id||map.active!==true||map.ownerId!==m.ownerId||
+          !enabled(owner)||owner.active!==true||owner.ownerId!==m.ownerId||owner.ownerUid!==uid)fail(403);
+     }
+     if(!await get('buses/'+id))fail(404);
+     const ref=details(id),d=dto((await tx.get(ref)).data());
+     if(!save)return d;
+     if(!Number.isSafeInteger(q.revision)||q.revision!==d.revision)fail(409);
+     if(typeof q.registration!=='string'||typeof q.conductorPhone!=='string')fail(400);
+     const registration=q.registration.toUpperCase().replace(/[ -]/g,'');
+     const conductorPhone=q.conductorPhone.replace(/[ -]/g,'').replace(/^\+91/,'');
+     if(!/^(?=.*[A-Z])(?=.*[0-9])[A-Z0-9]{6,15}$/.test(registration)||!/^([6-9]\d{9})?$/.test(conductorPhone))fail(400);
+     const next={registration,conductorPhone,revision:d.revision+1};
+     tx.set(ref,{...next,updatedBy:uid,updatedAt:FieldValue.serverTimestamp()});
+     return next;
+   });
+ }
+ async function info(b,layout){
+   if(!staging())return {};
+   if(!key(b.busId))fail(409);
+   const [busSnap,d]=await Promise.all([db.doc('buses/'+b.busId).get(),details(b.busId).get()]);
+   const bus=busSnap.data(),name=String(b.busName||'').trim()||String(bus?.busName||'').trim();
+   if(!name||!bus)fail(409);
+   const busType=String(bus.busType||b.busType||'');
+   const width=/2[+x]2/i.test(busType)?4:3;
+   if(!layout)layout=(await db.collection('buses').doc(b.busId).collection('seats').get()).docs.map(doc=>{
+     const s=doc.data();return {seatId:s.seatId||doc.id,deck:String(s.deck||'lower').toLowerCase(),row:s.row,position:s.position};
+   });
+   if(Number(bus.totalCapacity)>0&&layout.length!==Number(bus.totalCapacity))fail(409);
+   const slots=JSON.parse(windowLabels(JSON.stringify({width,seats:layout.map(s=>[s.seatId,s.deck,s.row,s.position])})));
+   const displaySeats=b.selectedSeats.map(id=>{if(!Object.hasOwn(slots,id))fail(409);return slots[id][0]});
+   if(!displaySeats.length)fail(409);
+   const {registration,conductorPhone}=dto(d.data());
+   return {busName:name,busType,registration,conductorPhone,displaySeats};
+ }
+ return {edit,info,staging};
+})();
+if(byTicketTools.staging()){
+ for(const action of ['read','save']){
+   app.post('/ticket-bus/'+action,requireFirebaseUser,async(req,res)=>{
+     res.set('Cache-Control','no-store');
+     try{return res.json({success:true,...await byTicketTools.edit(req.firebaseUser,req.body,action==='save')});}
+     catch(e){return res.status(e.ticketCode||503).json({success:false});}
+   });
+ }
+}
+
 const { ticketIsValid } = require("./ticket-eligibility.cjs");
 const { bookingContact, storedContact } = require("./booking-contact.cjs");
 
@@ -573,6 +671,7 @@ app.post(["/ticket-package", "/staff/ticket-package"], requireFirebaseUser, asyn
         gender: String(b.gender || ""),
         ...storedContact(b),
         seats: seatIds,
+        ...await byTicketTools.info(b,seatLayout),
         total: Number(b.total) || 0,
         paymentMethod: String(b.paymentMethod || ""),
         status: "confirmed", paymentStatus: "paid",
@@ -601,19 +700,21 @@ app.get("/ticket-verify", async (req, res) => {
     if (!snap.exists) return res.status(404).send(page("INVALID TICKET", "Booking does not exist.", "#b91c1c"));
     const b = snap.data();
     const valid = ticketIsValid(b, id);
+    const vehicle = valid ? await byTicketTools.info(b) : {};
     const detailRows = [
       ["Booking ID", id],
-      ["Bus", b.busName],
+      ["Bus", vehicle.busName || b.busName],
+      ...(vehicle.registration ? [["Registration", vehicle.registration]] : []),
       ["Route", `${b.from || ""} to ${b.to || ""}`],
       ["Boarding date", String(b.boardingDate || ticketDate(b))],
       ...(b.boardingDate && b.boardingDate !== ticketDate(b)
         ? [["Original trip date", ticketDate(b)]] : []),
-      ["Seats", Array.isArray(b.selectedSeats) ? b.selectedSeats.join(", ") : "N/A"],
+      ["Seats", byTicketTools.staging() ? (vehicle.displaySeats?.join(", ") || "N/A") : (Array.isArray(b.selectedSeats) ? b.selectedSeats.join(", ") : "N/A")],
       ["Booking", String(b.status || "unknown").toUpperCase()],
       ["Payment", String(b.paymentStatus || "unknown").toUpperCase()],
     ];
     const details = `<dl>${detailRows.map(([label, value]) => `<dt>${htmlEscape(label)}</dt><dd>${htmlEscape(value)}</dd>`).join("")}</dl>`;
-    return res.status(200).send(page(valid ? "VALID TICKET" : "NOT VALID FOR BOARDING", valid ? "Confirmed booking and paid payment verified." : "This booking is no longer confirmed and paid. Do not board using this ticket.", valid ? "#15803d" : "#b91c1c", details));
+    return res.status(200).send(page(valid ? (byTicketTools.staging() ? "TEST VERIFIED - NOT VALID FOR TRAVEL" : "VALID TICKET") : "NOT VALID FOR BOARDING", valid ? "Confirmed booking and paid payment verified." : "This booking is no longer confirmed and paid. Do not board using this ticket.", valid ? "#15803d" : "#b91c1c", details));
   } catch (error) {
     console.error("Ticket verify error:", error.message);
     return res.status(503).send(page("Verification unavailable", "Could not check current booking status. Please retry.", "#b45309"));
@@ -636,6 +737,7 @@ app.get("/release-status", (_req, res) => {
     firebaseConfigured: Boolean(db && auth), holdWorkerEnabled: Boolean(holdRuntime),
     razorpayConfigured: Boolean(razorpay),
     ticketVerificationConfigured: ticketServiceReady(),
+    ...(byTicketTools.staging()?{ticketBusDetailsV1:true}:{}),
     timetableApprovalEnabled: process.env.TIMETABLE_APPROVAL_ENABLED === "true",
     overnightBookingEnabled: overnightBookingEnabled(),
     tripScheduleEnforced: tripScheduleEnforced(),
