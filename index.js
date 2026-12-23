@@ -441,7 +441,41 @@ app.get("/", (_req, res) => res.json({ success: true, message: "Bus Yatra Paymen
 // Configure TICKET_VERIFY_SECRET (32+ strong random chars) in Render.
 // ---------------------------------------------------------------------------
 const TICKET_VERIFY_SECRET = process.env.TICKET_VERIFY_SECRET || "";
-const ticketUrlPolicy = require("./ticket-url-policy.cjs");
+const ticketUrlPolicy = (() => {
+  const policy = require("./ticket-url-policy.cjs");
+  const project = db?.projectId;
+  const env = process.env;
+  const staging = "https://bus-yatra-payment-backend.onrender.com";
+  const disabled = { ...policy, configuredOrigin: () => null };
+
+  if (!project || project !== auth?.app?.options?.projectId)
+    return disabled;
+
+  if (project === "bus-yatra-3dc11")
+    return policy;
+
+  if (project !== "bus-yatra-staging" ||
+      env.BUSYATRA_HOLD_PROJECT_ID !== project ||
+      !env.RAZORPAY_KEY_ID?.startsWith("rzp_test_"))
+    return disabled;
+
+  return {
+    ...policy,
+    configuredOrigin: raw =>
+      raw === staging ? staging : null,
+
+    verificationUrl(origin, id, token) {
+      if (origin !== staging ||
+          !policy.validId(id) ||
+          !policy.validToken(token))
+        throw Error("Invalid staging ticket");
+
+      return staging +
+        "/ticket-verify?id=" + id +
+        "&token=" + token;
+    }
+  };
+})();
 const TICKET_VERIFY_BASE = ticketUrlPolicy.configuredOrigin(process.env.TICKET_VERIFY_BASE_URL);
 const ticketServiceReady = () => Boolean(db && auth && TICKET_VERIFY_BASE && TICKET_VERIFY_SECRET.length >= 32);
 const ticketIdValid = ticketUrlPolicy.validId;
