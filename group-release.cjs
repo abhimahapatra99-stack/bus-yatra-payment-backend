@@ -41,6 +41,9 @@ async function reconcile(db,order,evidence,legacy){
    const ids=[...o.selectedSeats,...o.protectedSeatIds];
    if(ids.length>20||new Set(ids).size!==ids.length||ids.some(s=>typeof s!=='string'||!/^[-_a-zA-Z0-9]+$/.test(s)))return 'review';
    const writes=[];
+   const svc=femalePairs(db,tx,o);
+   let linked;
+   try{linked=await svc.inspect()}catch{return 'review'}
    const templates=new Map();
    const template=async id=>{
      if(!templates.has(id))templates.set(id,await get('buses/'+o.busId+'/seats/'+id));
@@ -50,10 +53,11 @@ async function reconcile(db,order,evidence,legacy){
    const privateKeys=[...permitted,'holdBookingId','holdUserId','busId','journeyDate','protectedByBookingId'];
    const only=(row,keys)=>row&&Object.keys(row).every(k=>keys.includes(k));
    for(const id of ids){
+     if(linked.others.has(id))continue;
      const ckey=base+'/seats/'+id,pkey=base+'/seat_status/'+id;
      const c=await get(ckey),p=await get(pkey),t=await template(id);
      const paired=o.protectedSeatIds.includes(id);
-     if(!only(c,privateKeys)||!only(p,permitted)||t?.seatId!==id||t.blocked||t.femaleOnly||
+     if(!only(c,linked.seats.has(id)?[...privateKeys,"byMate"]:privateKeys)||!only(p,permitted)||t?.seatId!==id||t.blocked||t.femaleOnly||
        (t.status!=null&&String(t.status).toLowerCase()!=='available'))return 'review';
      const peer=t.pairSeatId;
      if(peer==null||peer===''){
@@ -82,8 +86,10 @@ async function reconcile(db,order,evidence,legacy){
           r.bookingId||r.boardingDue||r.serverCounterVersion||r.paymentStatus||r.razorpayPaymentId||
           ms(r.holdExpiresAt)!==ms(o.holdExpiresAt))return 'review';
      }
+     if(linked.seats.has(id))continue;
      writes.push([ckey,id],[pkey,id]);
    }
+   svc.restore(linked);
    for(const [key,id] of writes)tx.set(db.doc(key),{seatId:id,status:'available'});
    tx.create(db.doc('expiry_watch/'+o.orderId),{orderId:o.orderId,bookingId:o.bookingId,state:'monitor_late_payment',createdAt:new Date()});
    tx.update(db.doc(key),{localHoldReleased:true,localHoldReleasedAt:new Date()});
@@ -91,3 +97,100 @@ async function reconcile(db,order,evidence,legacy){
  });
 }
 module.exports=reconcile;
+// Only the private journey records carry reciprocal online pair links.
+// Orders keep their original protected ids, even when both places are occupied.
+function femalePairs(db,tx,o){
+ const requireOK=ok=>{if(!ok)throw Error('Paired seat no longer available. Refresh and retry.')};
+ const valid=x=>typeof x==='string'&&/^[-_A-Za-z0-9]{1,100}$/.test(x);
+ const match=require('./c13-seat.cjs');
+ const base='journeys/'+o.journeyKey;
+ const priv=id=>db.doc(base+'/seats/'+id);
+ const pub=id=>db.doc(base+'/seat_status/'+id);
+ const read=async ref=>(await tx.get(ref)).data();
+ const tpl=id=>read(db.doc('buses/'+o.busId+'/seats/'+id));
+ const stage=()=>db.projectId==='bus-yatra-staging'&&process.env.BUSYATRA_HOLD_PROJECT_ID===db.projectId&&
+   process.env.RAZORPAY_KEY_ID?.startsWith('rzp_test_');
+ async function mates(a,b){
+   requireOK(stage()&&o.gender==='female'&&valid(a)&&valid(b)&&a!==b&&!o.selectedSeats.includes(b));
+   const t=await tpl(a),u=await tpl(b);
+   for(const [m,id,k] of [[t,a,b],[u,b,a]])requireOK(m?.seatId===id&&m.pairSeatId===k&&!m.blocked&&!m.femaleOnly&&
+      (!m.status||String(m.status).toLowerCase()==='available'));
+   requireOK(t.deck===u.deck&&t.seatType===u.seatType);
+ }
+ async function occupant(b,a){
+   const c=await read(priv(b)),p=await read(pub(b)),paid=c?.status==='booked';
+   const bookingId=paid?c.bookingId:c?.holdBookingId;
+   const owner={bookingId,userId:c?.holdUserId,holdExpiresAt:c?.holdExpiresAt};
+   requireOK(valid(bookingId)&&bookingId!==o.bookingId&&match(c,p,b,owner,false,paid)&&!c.pairPeer&&
+      !c.boardingDue&&!c.boardingVersion&&c.busId===o.busId);
+   if(paid){
+     const rec=await read(db.doc('bookings/'+bookingId));
+     requireOK(c.gender==='female'&&c.paymentStatus==='paid'&&c.bookingType==='online'&&
+       rec?.bookingId===bookingId&&rec.busId===o.busId&&rec.bookingType==='online'&&rec.seatLinkVersion===1&&
+       rec.gender==='female'&&rec.paymentStatus==='paid'&&rec.status==='confirmed'&&
+       rec.busId+'_'+rec.journeyDateString+(rec.isReturnTrip?'_return':'')===o.journeyKey&&
+       rec.selectedSeats.includes(b)&&!rec.selectedSeats.includes(a)&&rec.protectedSeatIds.includes(a));
+   }else requireOK(!c.paymentStatus&&!c.razorpayPaymentId&&!c.gender);
+   return {c,owner,paid};
+ }
+ async function claim(){
+   const links=new Map();
+   if(!stage()||o.gender!=='female')return links;
+   for(const a of o.selectedSeats){
+     const c=await read(priv(a));
+     requireOK(!c?.byMate);
+     const b=(await tpl(a))?.pairSeatId;
+     if(c?.status!=='femaleOnly'){
+       // A stale preflight cannot omit a newly vacant neighbour.
+       if(b&&!o.selectedSeats.includes(b)&&!o.protectedSeatIds.includes(b)){
+         requireOK(valid(b));
+         const other=await read(priv(b));
+         requireOK(other?.status==='blocked'||other?.status==='booked');
+       }
+       continue;
+     }
+     await mates(a,b);
+     const {c:peer,owner,paid}=await occupant(b,a);
+     requireOK(!peer.byMate&&c.busId===o.busId&&!c.boardingDue&&
+       match(c,await read(pub(a)),a,owner,true,paid)&&!o.protectedSeatIds.includes(b));
+     links.set(a,{b,peer});
+   }
+   return links;
+ }
+ async function inspect(confirmed=false){
+   const seats=new Map(),others=new Set();
+   if(!stage())return {seats,others};
+   for(const a of o.selectedSeats){
+     const c=await read(priv(a));
+     if(c?.byMate==null)continue;
+     const b=c.byMate.id;
+     await mates(a,b);
+     requireOK(o.protectedSeatIds.includes(b)&&!others.has(b)&&!c.pairPeer&&
+       match(c,await read(pub(a)),a,o,false,confirmed));
+     const {c:peer,owner,paid}=await occupant(b,a);
+     requireOK(peer.byMate?.id===a&&peer.byMate.link===c.seatLink&&c.byMate.link===peer.seatLink);
+     seats.set(a,{b,peer,owner,paid});others.add(b);
+   }
+   return {seats,others};
+ }
+ function bind(a,link,entry){
+   if(!entry)return {};
+   tx.update(priv(entry.b),{byMate:{id:a,link}});
+   return {byMate:{id:entry.b,link:entry.peer.seatLink}};
+ }
+ function restore(plan){
+   for(const [a,{b,peer,owner,paid}] of plan.seats){
+     const {byMate,...keep}=peer;
+     const shared={seatId:a,status:'femaleOnly',femaleOnly:true,seatLink:require('node:crypto').randomBytes(16).toString('hex')};
+     if(!paid)shared.holdExpiresAt=peer.holdExpiresAt;
+     const row={...shared,busId:o.busId,journeyDate:peer.journeyDate,protectedByBookingId:owner.bookingId};
+     if(!paid)Object.assign(row,{holdBookingId:owner.bookingId,holdUserId:peer.holdUserId});
+     tx.set(priv(b),keep);
+     tx.set(priv(a),row);
+     tx.set(pub(a),{...shared,updatedAt:new Date()});
+   }
+ }
+ return {claim,inspect,bind,restore};
+}
+module.exports.femalePairs=femalePairs;
+

@@ -737,7 +737,7 @@ app.get("/release-status", (_req, res) => {
     firebaseConfigured: Boolean(db && auth), holdWorkerEnabled: Boolean(holdRuntime),
     razorpayConfigured: Boolean(razorpay),
     ticketVerificationConfigured: ticketServiceReady(),
-    ...(byTicketTools.staging()?{ticketBusDetailsV1:true}:{}),
+    ...(byTicketTools.staging()?{ticketBusDetailsV1:true,femalePairV2:true}:{}),
     timetableApprovalEnabled: process.env.TIMETABLE_APPROVAL_ENABLED === "true",
     overnightBookingEnabled: overnightBookingEnabled(),
     tripScheduleEnforced: tripScheduleEnforced(),
@@ -1218,10 +1218,10 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
     const holdStartedAt = Timestamp.now();
     const holdExpiresAt = Timestamp.fromMillis(holdStartedAt.toMillis() + 15 * 60 * 1000);
     const bookingRef = db.collection("bookings").doc(bookingId);
-    reservationContext = { bookingId, userId: req.firebaseUser.uid, journeyKey, selectedSeats, protectedSeatIds, holdExpiresAt };
+    reservationContext = { bookingId, busId, gender, userId: req.firebaseUser.uid, journeyKey, selectedSeats, protectedSeatIds, holdExpiresAt };
 
     // Atomically claim all requested seats before creating the gateway order.
-    await db.runTransaction(async (tx) => {
+    const joinedPeers = await db.runTransaction(async (tx) => {
       const existingBooking = await tx.get(bookingRef);
       if (existingBooking.exists) throw new Error("This booking ID has already been used. Please retry checkout.");
       const domainBusSnap = await tx.get(busRef);
@@ -1231,8 +1231,10 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
       if ((tripScheduleEnforced() || boardingContext) && (!tripScheduleSnap.exists || !isPublishedTrip(tripScheduleSnap.data()))) {
         throw new Error("No bus service is published for this date. Payment has not started.");
       }
+      const pairService=require('./group-release.cjs').femalePairs(db,tx,reservationContext);
+      const joining=await pairService.claim();
       if (process.env.COUNTER_SERVER_V1_ENABLED === "true") {
-        await require('./shared-inventory.cjs').assertOnlineClaim({tx,busRef,bus,tripScheduleSnap,journeySeatsRef,
+        await require('./shared-inventory.cjs').assertOnlineClaim({tx,joining,busRef,bus,tripScheduleSnap,journeySeatsRef,
           publicRef:id=>publicSeatRef(journeyKey,id),selectedSeats,protectedSeatIds,gender,fareBySeat,
           fareFor:(fresh,t)=>routeFareFor(fresh,from,to,String(t.seatType||"seater").toLowerCase()==="sleeper"),
           closed:fresh=>bookingClosedForPassenger(fresh,journeyDate,isReturnTrip,boardingContext?.boardingAt)});
@@ -1247,6 +1249,7 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
       }
       // Expiration alone does not establish that an order is safe to replace.
       for (const id of [...selectedSeats, ...protectedSeatIds]) {
+        if(joining.has(id))continue;
         const privateRow = selectedSnaps[id] || pairSnaps[id];
         const publicRow = await tx.get(publicSeatRef(journeyKey, id));
         for (const snap of [privateRow, publicRow]) {
@@ -1279,6 +1282,7 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
       for (const id of selectedSeats) {
         const seatLink = crypto.randomBytes(16).toString('hex');
         tx.set(journeySeatsRef.doc(id), {
+          ...pairService.bind(id,seatLink,joining.get(id)),
           seatId: id, seatLink, status: "pendingPayment", holdBookingId: bookingId, holdUserId: req.firebaseUser.uid,
           holdExpiresAt, femaleOnly: FieldValue.delete(), protectedByBookingId: FieldValue.delete(),
           busId, journeyDate: Timestamp.fromDate(journeyDate),
@@ -1303,7 +1307,9 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
       // A sale was initiated; prevents an admin from silently unpublishing
       // this trip while its payment is in flight or after it has been sold.
       tx.set(tripScheduleRef, { salesStarted: true, lastSaleAttemptAt: FieldValue.serverTimestamp() }, { merge: true });
+      return [...joining.values()].map(v=>v.b);
     });
+    protectedSeatIds.push(...joinedPeers);
     reservationCreated = true;
 
 // Razorpay Orders API has no documented expire_by parameter.
@@ -1398,18 +1404,23 @@ await db.collection("razorpay_orders").doc(order.id).set({
         await db.runTransaction(async (tx) => {
           const migrationParent = await tx.get(db.collection("journeys").doc(reservationContext.journeyKey));
           require('./inventory-mode.cjs').assertLegacyWritable(migrationParent.exists ? migrationParent.data() : null);
+          const svc=require('./group-release.cjs').femalePairs(db,tx,reservationContext);
+          const linked=await svc.inspect();
           const refs = [...reservationContext.selectedSeats, ...reservationContext.protectedSeatIds].map((id) => journeySeatsRef.doc(id));
           const rows = [];
           for (const ref of refs) {
             const pub = publicSeatRef(reservationContext.journeyKey, ref.id);
+            if(linked.others.has(ref.id))continue;
             const c = (await tx.get(ref)).data();
             const p = (await tx.get(pub)).data();
             if (!c13Matches(c,p,ref.id,reservationContext,reservationContext.protectedSeatIds.includes(ref.id)) ||
                 !bookingDomain.ownsTemporaryHold(c,reservationContext)) {
               throw Error('Checkout seat ownership changed. Review the complete reservation.');
             }
+            if(linked.seats.has(ref.id))continue;
             rows.push([ref,pub]);
           }
+          svc.restore(linked);
           for (const [ref,pub] of rows) {
             tx.set(ref, {status:'available', seatLink:FieldValue.delete(), femaleOnly:FieldValue.delete(),
               protectedByBookingId:FieldValue.delete(), holdBookingId:FieldValue.delete(),
@@ -1726,6 +1737,7 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
 
       const selectedBusSnaps = {};
       const selectedJourneySnaps = {};
+      const linked=await require('./group-release.cjs').femalePairs(db,tx,savedOrder).inspect();
       const pairJourneySnaps = {};
 
       for (const id of seatIds) {
@@ -1738,6 +1750,7 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
       }
       for (const [ids, snapshots, paired] of [[seatIds,selectedJourneySnaps,false],[pairIds,pairJourneySnaps,true]]) {
         for (const id of ids) {
+          if(paired&&linked.others.has(id))continue;
           const pub = await tx.get(publicSeatRef(savedOrder.journeyKey,id));
           if (!c13Matches(snapshots[id].data(),pub.data(),id,savedOrder,paired))
             throw Error('Seat ownership changed. Payment requires reconciliation.');
@@ -1783,6 +1796,7 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
           throw new Error(`Invalid paired-seat configuration for seat ${id}.`);
         }
 
+        if(linked.others.has(id))continue;
         const snap = pairJourneySnaps[id];
         if (!snap.exists) {
           throw new Error(`Protected paired seat ${id} is missing.`);
@@ -1869,6 +1883,7 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
       }
 
       for (const id of pairIds) {
+        if(linked.others.has(id))continue;
         tx.set(journeySeatsRef.doc(id), {
           status: "femaleOnly",
           femaleOnly: true,
@@ -2094,10 +2109,13 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
       const seatSnaps = [];
       for (const ref of refs) seatSnaps.push(await tx.get(ref));
       if (!selected.length || ids.length !== selected.length + protectedIds.length) throw Error('Invalid cancellation seat list.');
+      const svc=require('./group-release.cjs').femalePairs(db,tx,{...booking,bookingId,journeyKey,selectedSeats:selected,protectedSeatIds:protectedIds});
+      const linked=booking.bookingType==='online'&&booking.seatLinkVersion===1?await svc.inspect(true):{others:new Set(),seats:new Map()};
       if (booking.bookingType === 'online' && booking.seatLinkVersion == null) {
         await require('./legacy-paid.cjs')(tx,db,booking,bookingId,journeyKey,selected,protectedIds,seatSnaps);
       } else {
         for (const [i,id] of ids.entries()) {
+          if(linked.others.has(id))continue;
           const p = (await tx.get(publicSeatRef(journeyKey,id))).data(), c = seatSnaps[i].data();
           if (booking.bookingType === 'online') {
             if (booking.seatLinkVersion !== 1 || !c13Matches(c,p,id,{bookingId},protectedIds.includes(id),true))
@@ -2118,6 +2136,8 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
 
       const restoredPairs = await require('./pair-policy.cjs').context(db,tx,'journeys/'+journeyKey)
         .restore({...booking,selectedSeats:selected,protectedSeatIds:protectedIds},FieldValue.serverTimestamp());
+      svc.restore(linked);
+      for(const id of [...linked.seats.keys(),...linked.others])restoredPairs.set(id,true);
       tx.update(bookingRef, {
         status: "cancelled", cancelledAt: FieldValue.serverTimestamp(),
         refundStatus, refundAmountPaise, refundPercentage,
