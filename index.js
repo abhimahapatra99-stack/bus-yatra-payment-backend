@@ -365,6 +365,7 @@ function cancellationDeparture(bus, booking, date) {
   }
   return new Date(date.getTime() + mins * 60000);
 }
+const fareV2=require('./fare-policy.cjs');
 function cancellationRefundAmount(paidAmountPaise, departure, now = new Date()) {
   const hours = (departure.getTime() - now.getTime()) / 3600000;
   const percentage = hours > 24 ? 90 : (hours > 6 ? 50 : 0);
@@ -844,7 +845,7 @@ app.get("/release-status", (_req, res) => {
     firebaseConfigured: Boolean(db && auth), holdWorkerEnabled: Boolean(holdRuntime),
     razorpayConfigured: Boolean(razorpay),
     ticketVerificationConfigured: ticketServiceReady(),
-    ...(byTicketTools.staging()?{ticketBusDetailsV1:true,femalePairV2:true,busAssignmentsV1:true,staffManagementEnabled:process.env.ORIGINAL_STAFF_MANAGEMENT_ENABLED==='true'}:{}),
+    ...(byTicketTools.staging()?{ticketBusDetailsV1:true,femalePairV2:true,busAssignmentsV1:true,farePolicyV2:true,staffManagementEnabled:process.env.ORIGINAL_STAFF_MANAGEMENT_ENABLED==='true'}:{}),
     timetableApprovalEnabled: process.env.TIMETABLE_APPROVAL_ENABLED === "true",
     overnightBookingEnabled: overnightBookingEnabled(),
     tripScheduleEnforced: tripScheduleEnforced(),
@@ -1328,9 +1329,11 @@ app.post("/create-order", requireFirebaseUser, async (req, res) => {
     reservationContext = { bookingId, busId, gender, userId: req.firebaseUser.uid, journeyKey, selectedSeats, protectedSeatIds, holdExpiresAt };
 
     // Atomically claim all requested seats before creating the gateway order.
+    let fareLockV2;
     const joinedPeers = await db.runTransaction(async (tx) => {
       const existingBooking = await tx.get(bookingRef);
       if (existingBooking.exists) throw new Error("This booking ID has already been used. Please retry checkout.");
+      if(byTicketTools.staging())fareLockV2=await fareV2.lock(async p=>(await tx.get(db.doc(p))).data(),busId,totalRupees*100);
       const domainBusSnap = await tx.get(busRef);
       if (!domainBusSnap.exists || bookingDomain.isFixtureBus(busId, domainBusSnap.data())) throw new Error("Bus is not eligible for customer checkout.");
       const tripScheduleSnap = await tx.get(tripScheduleRef);
@@ -1433,6 +1436,7 @@ const order = await razorpay.orders.create({
 createdGatewayOrder = order;
 
 await db.collection("razorpay_orders").doc(order.id).set({
+  ...(fareLockV2?{fareLockV2}:{}),
   orderId: order.id,
   seatLinkVersion: 1,
   bookingId,
@@ -1477,7 +1481,7 @@ await db.collection("razorpay_orders").doc(order.id).set({
 });
 
     orderRecordSaved = true;
-    return res.status(200).json({ success: true, orderId: order.id, amount: order.amount, currency: order.currency, bookingId, total: totalRupees, holdExpiresAt: holdExpiresAt.toDate().toISOString() });
+    return res.status(200).json({ success: true, orderId: order.id, amount: order.amount, currency: order.currency, bookingId, total: totalRupees, ...(fareLockV2?{appFeePaise:fareLockV2.split.platformPaise}:{}), holdExpiresAt: holdExpiresAt.toDate().toISOString() });
   } catch (error) {
     console.error("Create order failed:", error.message);
     // If Razorpay created an order but Firestore failed to save its metadata,
@@ -1925,8 +1929,11 @@ async function verifyCapturedPaymentAndBook(req, res, reconciliation = false) {
 
       const bookingDate = Timestamp.fromDate(date);
 
+      if(currentOrder.bookingId!==savedOrder.bookingId||currentOrder.busId!==savedOrder.busId||currentOrder.total!==savedOrder.total)throw Error('Order changed');
+      const fareFields=fareV2.issue(tx,db,currentOrder,orderId,paymentId);
       tx.set(bookingRef, {
         bookingId: savedOrder.bookingId,
+        ...fareFields,
         bookingType: "online",
         seatLinkVersion: 1,
         userId: savedOrder.userId,
@@ -2148,17 +2155,19 @@ app.post("/cancellation-quote", requireFirebaseUser, async (req, res) => {
     if (!isAdmin && bookingClosedForPassenger(bus, date, booking.isReturnTrip === true, booking.boardingAt)) {
       return res.status(403).json({ success: false, message: "Cancellation is closed for this journey." });
     }
-    const quote = cancellationQuoteFor(booking, bus, date);
+    if(booking.bookingId!==bookingId&&booking.farePolicyV2)throw Error('Booking mismatch');
+    const quote = await fareV2.quote(db,null,booking,cancellationQuoteFor(booking, bus, date));
     return res.status(200).json({
       success: true, bookingId,
       refundStatus: quote.refundStatus,
       refundAmountPaise: quote.refundAmountPaise,
       refundPercentage: quote.refundPercentage,
+      ...(quote.allocation?{farePolicyV2:true,busId:booking.busId,appFeePaise:quote.allocation.platformPaise,refundBasePaise:quote.paidAmountPaise-quote.allocation.platformPaise}:{}),
       paymentMethod: quote.onlinePaid ? "Razorpay" : String(booking.paymentMethod || "Other"),
       warning: quote.refundStatus === "needs_review"
         ? "Payment/refund fields are incomplete. Cancellation will require manual refund review."
         : quote.refundStatus === "not_eligible"
-          ? "No refund is due within 6 hours of departure."
+          ? "No refund is due under the cancellation rules."
           : "Refund is an estimate. Final eligibility is recalculated when you confirm. Razorpay processing is separate from booking cancellation.",
     });
   } catch (error) {
@@ -2234,7 +2243,8 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
         }
       }
 
-      const quote = cancellationQuoteFor(booking, bus, date);
+      if(booking.bookingId!==bookingId&&booking.farePolicyV2)throw Error('Booking mismatch');
+      const quote = await fareV2.quote(db,tx,booking,cancellationQuoteFor(booking, bus, date));
       const { paymentId, paidAmountPaise, onlinePaid, departure,
         refundStatus, refundAmountPaise, refundPercentage } = quote;
 
@@ -2245,6 +2255,7 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
         .restore({...booking,selectedSeats:selected,protectedSeatIds:protectedIds},FieldValue.serverTimestamp());
       svc.restore(linked);
       for(const id of [...linked.seats.keys(),...linked.others])restoredPairs.set(id,true);
+      fareV2.commit(db,tx,booking,quote,req.body);
       tx.update(bookingRef, {
         status: "cancelled", cancelledAt: FieldValue.serverTimestamp(),
         refundStatus, refundAmountPaise, refundPercentage,
@@ -2254,10 +2265,10 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
           bookingId, userId: booking.userId, paymentId, paidAmountPaise,
           refundAmountPaise, refundPercentage, currency: "INR",
           status: refundStatus, mode: "automatic_with_manual_review_fallback",
-          reason: "booking_cancellation", policyVersion: "cancellation_v1_90_50_0",
+          reason: "booking_cancellation", policyVersion: quote.allocation?"app_first_v2":"cancellation_v1_90_50_0",
           departureAt: departure ? Timestamp.fromDate(departure) : null,
           createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
-          note: departure ? (refundAmountPaise > 0 ? "Refund initiation claimed; gateway result pending." : "No refund: cancellation is within 6 hours of departure.") : "Departure time unavailable; manual review required. No gateway request sent.",
+          note: departure ? (refundAmountPaise > 0 ? "Refund initiation claimed; gateway result pending." : "No refund due under the cancellation policy.") : "Departure time unavailable; manual review required. No gateway request sent.",
         });
       }
       refs.forEach((ref, i) => {
@@ -2271,7 +2282,7 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
           tx.set(publicSeatRef(journeyKey, ids[i]), { seatId: ids[i], status: "available", seatLink: FieldValue.delete(), femaleOnly: FieldValue.delete(), holdExpiresAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
         }
       });
-      return { alreadyCancelled: false, refundStatus, refundAmountPaise, paymentId, refundPercentage };
+      return { alreadyCancelled: false, refundStatus, refundAmountPaise, paymentId, refundPercentage, v2:!!quote.allocation };
     });
 
     if (outcome.alreadyCancelled) {
@@ -2288,7 +2299,7 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
         const gatewayRefund = await razorpay.payments.refund(outcome.paymentId, {
           amount: outcome.refundAmountPaise,
           speed: "normal",
-          notes: { bookingId, reason: "booking_cancellation", policyVersion: "cancellation_v1_90_50_0" },
+          notes: { bookingId, reason: "booking_cancellation", policyVersion: outcome.v2?"app_first_v2":"cancellation_v1_90_50_0" },
         });
         const gatewayStatus = String(gatewayRefund.status || "").toLowerCase();
         const mappedStatus = gatewayStatus === "processed" ? "successful" : gatewayStatus === "failed" ? "failed" : "processing";
