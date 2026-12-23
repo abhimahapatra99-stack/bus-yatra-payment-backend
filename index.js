@@ -594,6 +594,113 @@ if(byTicketTools.staging()){
  }
 }
 
+// Staging Super Admin only. Changing a mapping never changes the account role.
+function byAssignments(opts) {
+ const {db,auth,enabled,superIds}=opts;
+ const root='partner_private/control/';
+ const check=(ok,msg='REVIEW')=>{if(!ok)throw Object.assign(Error('Assignment unavailable'),{reason:msg})};
+ const id=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,100}$/.test(x);
+ const label=x=>typeof x==='string'?x.replace(/[\x00-\x1f\u202a-\u202e\u2066-\u2069]/g,' ').trim().slice(0,140):'';
+ const version=x=>x?[x.revision||'',x.updatedAt||''].join('|'):'';
+ return async(user,q)=>{
+   const uid=user?.uid;
+   check(enabled(),'DISABLED');
+   check(id(uid)&&user.firebase?.sign_in_provider==='password'&&superIds().includes(uid),'DENIED');
+   const fields={list:'action',partner:'action,busId,ownerId,previous,revision',trip:'action,busId,date,isReturnTrip,revision,uid'};
+   check(q&&Object.hasOwn(fields,q.action)&&Object.keys(q).sort().join(',')===fields[q.action]);
+   if(q.action==='trip'){
+     check(id(q.uid)&&q.uid!==uid&&!superIds().includes(q.uid));
+     if(q.busId!==''){
+       check(id(q.busId)&&typeof q.isReturnTrip==='boolean'&&typeof q.date==='string'&&/^\d{4}-\d\d-\d\d$/.test(q.date));
+       check(q.date>=new Date(Date.now()+19800000).toISOString().slice(0,10)&&new Date(q.date+'T00:00:00Z').toISOString().slice(0,10)===q.date,'DATE');
+       const u=await auth.getUser(q.uid);
+       check(u.uid===q.uid&&!u.disabled&&!!u.email&&u.providerData?.some(p=>p.providerId==='password')&&!u.phoneNumber);
+     }else check(q.date===''&&q.isReturnTrip===false);
+   }
+   return db.runTransaction(async tx=>{
+     const get=async path=>(await tx.get(db.doc(path))).data();
+     const list=async query=>{const r=await tx.get(query.limit(301));check(r.docs.length<=300,'LIMIT');return r.docs};
+     const rows=async path=>list(db.collection(path));
+     const profile=await get('users/'+uid);
+     check(enabled()&&superIds().includes(uid)&&profile?.role==='admin'&&!profile.disabled&&profile.active!==false&&!await get('partner_access/'+uid),'DENIED');
+     const opPath=root+'operators/',mapPath=root+'bus_mappings/',conPath=root+'conductor_assignments/';
+     const owner=async k=>{
+       check(id(k));const o=await get(opPath+k);
+       if(o?.ownerId!==k||!o.active||!id(o.ownerUid))return null;
+       const m=await get('partner_access/'+o.ownerUid),u=await get('users/'+o.ownerUid);
+       return o.active===true&&m?.active===true&&m.uid===o.ownerUid&&m.kind==='owner'&&m.ownerId===k&&u?.role==='customer'&&!u.disabled?{u,uid:o.ownerUid}:null;
+     };
+     const person=(u,k)=>[label(u?.name||u?.fullName||u?.displayName),label(u?.email)].filter(Boolean).join(' • ')||'Account …'+k.slice(-6);
+     if(q.action==='list'){
+       const partners=[],buses=[],conductors=[];
+       for(const d of await rows(root+'operators')){
+         if(!d.data().active)continue;
+         const o=await owner(d.id);
+         if(o)partners.push({id:d.id,label:person(o.u,o.uid)});
+       }
+       for(const d of await rows('buses')){
+         const b=d.data();if(!id(d.id)||require('./booking-domain.cjs').isFixtureBus(d.id,b))continue;
+         const m=await get(mapPath+d.id),details=await get(root+'ticket_bus_details/'+d.id);
+         check(!m||m.busId===d.id);
+         buses.push({id:d.id,label:label(b.busName||b.name)||'Bus',route:[label(b.from),label(b.to)].join(' → '),
+           plate:label(details?.registration||b.registrationNumber||b.busNumber),time:label(b.departureTime),
+           ownerId:m?.active===true?m.ownerId:'',revision:version(m)});
+       }
+       for(const d of await rows(root+'conductor_assignments')){
+         const c=d.data();check(id(d.id)&&c.uid===d.id);
+         const u=await get('users/'+d.id);
+         if(!c.active&&u?.role!=='conductor')continue;
+         conductors.push({uid:d.id,label:person(u,d.id),busId:c.active?c.busId:'',date:c.active?c.date:'',isReturnTrip:c.active&&c.isReturnTrip===true,revision:version(c)});
+       }
+       return {partners,buses,conductors};
+     }
+     const stamp={revision:require('node:crypto').randomUUID(),actorUid:uid,updatedAt:new Date().toISOString()};
+     let path,old,next;
+     if(q.busId!==''){
+       check(id(q.busId));const bus=await get('buses/'+q.busId);
+       check(bus&&!require('./booking-domain.cjs').isFixtureBus(q.busId,bus));
+     }
+     if(q.action==='partner'){
+       check(id(q.busId)&&q.previous!==q.ownerId);
+       path=mapPath+q.busId;old=await get(path);
+       check(!old||old.busId===q.busId);
+       check((old?.active===true?old.ownerId:'')===q.previous&&version(old)===q.revision,'STALE');
+       if(q.ownerId!=='')check(await owner(q.ownerId),'PARTNER');
+       if(old){
+         check(old.active===true||old.removedByDirectory===true);
+         const trips=await list(db.collection(root+'conductor_assignments').where('busId','==',q.busId));
+         check(!trips.some(d=>d.data().active),'TRIPS');
+         const bookings=await list(db.collection('bookings').where('busId','==',q.busId));
+         check(!bookings.some(d=>{const b=d.data();return b.ownerId||b.bookingType==='counter'||b.boardingVersion||b.segmentWriterVersion}),'HISTORY');
+       }
+       next={busId:q.busId,ownerId:q.ownerId,active:q.ownerId!=='',removedByDirectory:q.ownerId==='',boardingEnabled:false,customerBoardingEnabled:false,boardingMaxDueSeats:1,...stamp};
+     }else{
+       path=conPath+q.uid;old=await get(path);
+       check(old?.uid===q.uid&&version(old)===q.revision,'STALE');
+       if(q.busId===''){check(old.active===true);next={...old,active:false,...stamp};}
+       else{
+         const c=await get('users/'+q.uid),m=await get(mapPath+q.busId);
+         check(c?.role==='conductor'&&!c.disabled&&!await get('partner_access/'+q.uid)&&!await get('partner_agents/'+q.uid));
+         check(m?.active===true&&m.busId===q.busId&&await owner(m.ownerId),'PARTNER');
+         next={uid:q.uid,ownerId:m.ownerId,busId:q.busId,date:q.date,isReturnTrip:q.isReturnTrip,active:true,...stamp};
+       }
+     }
+     tx.create(db.doc(root+'assignment_history/'+stamp.revision),{path,previous:old||null,next});
+     tx.set(db.doc(path),next);
+     return {applied:true};
+   });
+ };
+}
+if(byTicketTools.staging()){
+ const manage=byAssignments({db,auth,enabled:()=>byTicketTools.staging()&&process.env.ORIGINAL_STAFF_MANAGEMENT_ENABLED==='true',
+   superIds:()=>String(process.env.ORIGINAL_SUPER_ADMIN_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean)});
+ app.post('/admin/bus-assignments',requireFirebaseUser,async(req,res)=>{
+   res.set('Cache-Control','no-store');
+   try{return res.json({success:true,...await manage(req.firebaseUser,req.body)});}
+   catch(e){const code=e.reason||'REVIEW';return res.status(code==='DENIED'?403:code==='DISABLED'?503:409).json({success:false,code});}
+ });
+}
+
 const { ticketIsValid } = require("./ticket-eligibility.cjs");
 const { bookingContact, storedContact } = require("./booking-contact.cjs");
 
@@ -737,7 +844,7 @@ app.get("/release-status", (_req, res) => {
     firebaseConfigured: Boolean(db && auth), holdWorkerEnabled: Boolean(holdRuntime),
     razorpayConfigured: Boolean(razorpay),
     ticketVerificationConfigured: ticketServiceReady(),
-    ...(byTicketTools.staging()?{ticketBusDetailsV1:true,femalePairV2:true}:{}),
+    ...(byTicketTools.staging()?{ticketBusDetailsV1:true,femalePairV2:true,busAssignmentsV1:true,staffManagementEnabled:process.env.ORIGINAL_STAFF_MANAGEMENT_ENABLED==='true'}:{}),
     timetableApprovalEnabled: process.env.TIMETABLE_APPROVAL_ENABLED === "true",
     overnightBookingEnabled: overnightBookingEnabled(),
     tripScheduleEnforced: tripScheduleEnforced(),
