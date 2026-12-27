@@ -14,7 +14,7 @@ async function lookup(opts,actor,q){
  const rows=await db.runTransaction(async tx=>{
   const read=async k=>(await tx.get(db.doc(k))).data();
   const gate=await read('users/'+actor);
-  need(enabled()&&superAdminUids().includes(actor)&&gate?.role==='admin'&&!await read('partner_access/'+actor));
+  need(enabled()&&superAdminUids().includes(actor)&&gate?.role==='admin'&&!gate.disabled&&gate.active!==false&&!gate.revoked&&!gate.revokedAt&&!await read('partner_access/'+actor));
   if(kind==='saved')return saved(tx,db,read,s);
   const out=[];
   if(!people){
