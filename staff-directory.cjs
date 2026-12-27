@@ -105,7 +105,7 @@ async function saved(tx,db,read,kind){
    buses.get(m.ownerId).push(await busName(d.id));
   }
   for(const d of await all(base+'operators')){
-   const o=d.data();if(d.id===require("./own.cjs").owner&&require("./own.cjs").internal(o))continue;need(o.ownerId===d.id&&valid(d.id)&&valid(o.ownerUid));
+   const o=d.data();need(o.ownerId===d.id&&valid(d.id)&&valid(o.ownerUid));
    const mem=await read('partner_access/'+o.ownerUid);
    need(mem?.kind==='owner'&&mem.uid===o.ownerUid&&mem.ownerId===d.id);
    const policy=valid(o.policyVersion)?await read(base+'operators/'+d.id+'/policies/'+o.policyVersion):null;

@@ -735,7 +735,8 @@ app.get("/release-status", (_req, res) => {
   return res.json({
     success: true,
     release: "by-combined-review-15m", seatHoldMinutes: 15,
-    shivomSetup: require("./own.cjs").enabled(db,auth),
+    shivomPartnerRates: require("./own.cjs").configured(db,auth),
+    shivomPartnerSetup: require("./own.cjs").enabled(db,auth),
     firebaseConfigured: Boolean(db && auth), holdWorkerEnabled: Boolean(holdRuntime),
     razorpayConfigured: Boolean(razorpay),
     ticketVerificationConfigured: ticketServiceReady(),
