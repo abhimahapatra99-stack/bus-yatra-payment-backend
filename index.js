@@ -729,11 +729,13 @@ app.get("/razorpay-key", (_req, res) => {
 // Published schedules for the customer search results. Does not expose personal data.
 // Phase 8-12 prelaunch read-only release status. No secrets or user data.
 // Feature gates must remain OFF until controlled integration tests pass.
+require('./own.cjs').register(app,db,auth,requireFirebaseUser);
 app.get("/release-status", (_req, res) => {
   res.set("Cache-Control", "no-store, max-age=0");
   return res.json({
     success: true,
     release: "by-combined-review-15m", seatHoldMinutes: 15,
+    shivomSetup: require("./own.cjs").enabled(db,auth),
     firebaseConfigured: Boolean(db && auth), holdWorkerEnabled: Boolean(holdRuntime),
     razorpayConfigured: Boolean(razorpay),
     ticketVerificationConfigured: ticketServiceReady(),
