@@ -4,13 +4,13 @@ const chart=require('./original-chart.cjs'),root='partner_private/control/';
 const need=x=>{if(!x)throw Error('Access or data review required')};
 const good=x=>x&&!x.disabled&&!x.revoked&&!x.revokedAt&&x.active!==false&&!x.demoOnly;
 const enabled=(db,auth,e=process.env)=>configured(db,auth,e)&&e.BUSYATRA_OWNER_PANEL_ENABLED==='true';
-const fields={home:[],bus:['closed','expected'],schedule:['date','isReturnTrip'],publish:['date','isReturnTrip','expected','status'],chart:['date','isReturnTrip'],bookings:['date','isReturnTrip'],report:['date','isReturnTrip'],list:['kind'],add:['kind','email','date','isReturnTrip'],approve:['key'],remove:['key'],assigned:[]};
+const fields={home:[],bus:['closed','expected'],schedule:['date','isReturnTrip'],publish:['date','isReturnTrip','expected','status'],chart:['date','isReturnTrip'],bookings:['date','isReturnTrip'],report:['date','isReturnTrip'],list:['kind'],add:['kind','email','date','isReturnTrip'],approve:['key'],remove:['key'],assigned:[],dutyTrips:['revision'],activate:['key','revision'],standby:['key','revision'],dutyChart:['date','isReturnTrip','revision']};
 async function panel(db,auth,user,q,tools,e=process.env){
  need(enabled(db,auth,e)&&user?.firebase?.sign_in_provider==='password'&&q&&Object.hasOwn(fields,q.action));
  const {action:a}=q,uid=require('./agent-original.cjs').id(user.uid),admin=uid===e.SHIVOM_ADMIN_UID,target=e.SHIVOM_OWNER_UID;
  need(Object.keys(q).sort().join()===['action',...fields[a]].sort().join());
- need(admin?['list','approve','remove'].includes(a):uid===target?!['approve','assigned'].includes(a):a==='assigned');
- if(['approve','remove','add','publish','bus'].includes(a)){
+ need(admin?['list','approve','remove'].includes(a):uid===target?!['approve','assigned','dutyChart','dutyTrips'].includes(a):['assigned','dutyChart','dutyTrips'].includes(a));
+ if(['approve','remove','add','publish','bus','activate','standby'].includes(a)){
   const age=Date.now()/1000-user.auth_time;need(age>=0&&age<600);
  }
  if('kind' in q)need(['agent','conductor'].includes(q.kind));
@@ -38,27 +38,46 @@ async function panel(db,auth,user,q,tools,e=process.env){
    need(q.expected===closed&&typeof q.closed==='boolean'&&q.closed!==closed&&(!closed||b.ownerPauseBy===uid));
    tx.update(db.doc('buses/'+bus),{manualBookingClosed:q.closed,ownerPauseBy:q.closed?uid:null});return {};
   }
+  const duty=require('./conductor-duty.cjs').forBus({db,tx,get,query,auth,uid,target,admin,e});
+  if(a==='activate'||a==='standby')return duty.change(q);
+  if(a==='list'&&q.kind==='conductor')return duty.list();
+  let grant=null;
+  if(a==='dutyChart'||a==='dutyTrips'){
+   grant=await duty.grant(profile,q.revision);
+   const yesterday=new Date(Date.parse(today+'T00:00:00Z')-86400000).toISOString().slice(0,10);
+   if(a==='dutyTrips'){
+    const trips=[];
+    for(const date of [today,yesterday])for(const isReturnTrip of [false,true]){
+     if(date!==today&&b[isReturnTrip?'returnArrivalNextDay':'arrivalNextDay']!==true)continue;
+     const j=await get('journeys/'+bus+'_'+date+(isReturnTrip?'_return':''));
+     if(j?.serviceStatus==='scheduled'&&j.busId===bus&&j.scheduleDate===date&&j.isReturnTrip===isReturnTrip)trips.push({date,isReturnTrip});
+    }
+    return {trips};
+   }
+   need(q.date===today||(q.date===yesterday&&b[q.isReturnTrip?'returnArrivalNextDay':'arrivalNextDay']===true));
+  }
   if(a==='assigned'){
    const x=await get(root+'conductor_assignments/'+uid);
-   need(profile.role==='conductor'&&good(x)&&x.active===true&&x.busId===bus&&x.ownerId===owner&&x.uid===uid);
+   need(x?.mode!=='roster'&&profile.role==='conductor'&&good(x)&&x.active===true&&x.busId===bus&&x.ownerId===owner&&x.uid===uid);
    trip=chart.request({busId:bus,date:x.date,isReturnTrip:x.isReturnTrip});
   }
   if(a==='list'){
    const rows=await query(dir,'kind',q.kind,200);
-   return {rows:rows.filter(r=>r.ownerId===owner&&r.busId===bus&&['pending','active'].includes(r.state)).map(({key,email,state,date,isReturnTrip})=>({key,email,state,date,isReturnTrip}))};
+   return {rows:rows.filter(r=>r.ownerId===owner&&r.busId===bus&&['pending','active','standby'].includes(r.state)).map(({key,email,state,date,isReturnTrip})=>({key,email,state,date,isReturnTrip}))};
   }
   if(a==='add'){
    need(typeof q.email==='string'&&q.email.length<=200&&/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(q.email)&&q.date>=today);
    const email=q.email.toLowerCase(),key=require('node:crypto').randomUUID();
    const rows=await query(dir,'kind',q.kind,200);
-   need(!rows.some(r=>r.email===email&&['pending','active'].includes(r.state)));
+   need(!rows.some(r=>r.email===email&&['pending','active','standby'].includes(r.state)));
    tx.create(db.doc(dir+'/'+key),{key,email,kind:q.kind,state:'pending',...trip,ownerId:owner,by:uid});return {};
   }
   if(a==='approve'||a==='remove'){
    const path=dir+'/'+require('./agent-original.cjs').id(q.key),r=await get(path);
-   need(r&&r.key===q.key&&r.ownerId===owner&&r.busId===bus&&r.by===target&&['pending','active'].includes(r.state));
+   need(r&&r.key===q.key&&r.ownerId===owner&&r.busId===bus&&r.by===target&&['pending','active','standby'].includes(r.state));
    const conductor=r.kind==='conductor';need(conductor||r.kind==='agent');
    const assignment=root+'conductor_assignments/';
+   if(conductor&&a==='remove'&&r.state!=='pending')return duty.change(q);
    if(a==='approve'){
     need(r.state==='pending');
     const acc=await auth.getUserByEmail(r.email),id=require('./agent-original.cjs').id(acc.uid);
@@ -69,9 +88,8 @@ async function panel(db,auth,user,q,tools,e=process.env){
     need(!old?u.role==='customer':conductor&&u.role==='conductor'&&old.active===false&&old.ownerId===owner&&old.busId===bus);
     const scope={uid:id,ownerId:owner,busId:bus,active:true,requestKey:q.key,approvedBy:uid};
     if(conductor){
-     need(r.date>=today);
-     tx.update(db.doc('users/'+id),{role:'conductor'});
-     tx.set(db.doc(assignment+id),{...scope,date:r.date,isReturnTrip:r.isReturnTrip});
+     need(!old||old.removed===true||old.mode!=='roster');
+     return duty.approve(r,scope);
     }else{
      tx.create(db.doc('partner_access/'+id),{...scope,kind:'agent'});
      tx.create(db.doc('partner_agents/'+id),{...scope,scopeBusId:bus});
@@ -103,14 +121,15 @@ async function panel(db,auth,user,q,tools,e=process.env){
    const rows=(await query('bookings','busId',bus)).filter(v=>v.journeyDateString===date&&(v.isReturnTrip===true)===isReturnTrip&&(!v.ownerId||v.ownerId===owner)&&!require('./booking-domain.cjs').isFixtureBus(bus,v));
    return {rows:rows.map(({bookingId,status,paymentStatus,selectedSeats})=>({bookingId,status,paymentStatus,selectedSeats}))};
   }
-  const opts={enabled:()=>true};
+  if(grant)need(status==='scheduled'&&p.busId===bus&&p.scheduleDate===date&&p.isReturnTrip===isReturnTrip);
+  const opts={enabled:()=>true,rosterGrant:grant};
   if(a==='report'){
    const {scope,totals,coverage}=await require('./original-accounting.cjs').service(scoped,opts).report(uid,trip);
    need(scope==='owner');return {totals,coverage};
   }
-  need(['chart','assigned'].includes(a));
+  need(['chart','assigned','dutyChart'].includes(a));
   const data=await chart.service(scoped,opts).chart(uid,trip);
-  need(data.scope===(a==='assigned'?'conductor':'partner'));
+  need(data.scope===(a==='chart'?'partner':'conductor'));
   const final=validTime&&status==='scheduled'&&tools.bookingClosed({...b,manualBookingClosed:false},tools.parseDate(date),isReturnTrip)&&!data.reviewRequired&&!data.counts.held&&!data.counts.review;
   return {...data,busType:b.busType||"",dueBookings:[],final};
  });
