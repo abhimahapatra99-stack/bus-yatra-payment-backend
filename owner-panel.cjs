@@ -1,0 +1,119 @@
+'use strict';
+const {configured,bus,owner}=require('./own.cjs');
+const chart=require('./original-chart.cjs'),root='partner_private/control/';
+const need=x=>{if(!x)throw Error('Access or data review required')};
+const good=x=>x&&!x.disabled&&!x.revoked&&!x.revokedAt&&x.active!==false&&!x.demoOnly;
+const enabled=(db,auth,e=process.env)=>configured(db,auth,e)&&e.BUSYATRA_OWNER_PANEL_ENABLED==='true';
+const fields={home:[],bus:['closed','expected'],schedule:['date','isReturnTrip'],publish:['date','isReturnTrip','expected','status'],chart:['date','isReturnTrip'],bookings:['date','isReturnTrip'],report:['date','isReturnTrip'],list:['kind'],add:['kind','email','date','isReturnTrip'],approve:['key'],remove:['key'],assigned:[]};
+async function panel(db,auth,user,q,tools,e=process.env){
+ need(enabled(db,auth,e)&&user?.firebase?.sign_in_provider==='password'&&q&&Object.hasOwn(fields,q.action));
+ const {action:a}=q,uid=require('./agent-original.cjs').id(user.uid),admin=uid===e.SHIVOM_ADMIN_UID,target=e.SHIVOM_OWNER_UID;
+ need(Object.keys(q).sort().join()===['action',...fields[a]].sort().join());
+ need(admin?['list','approve','remove'].includes(a):uid===target?!['approve','assigned'].includes(a):a==='assigned');
+ if(['approve','remove','add','publish','bus'].includes(a)){
+  const age=Date.now()/1000-user.auth_time;need(age>=0&&age<600);
+ }
+ if('kind' in q)need(['agent','conductor'].includes(q.kind));
+ const today=new Date(Date.now()+19800000).toISOString().slice(0,10);
+ let trip='date' in q?chart.request({busId:bus,date:q.date,isReturnTrip:q.isReturnTrip}):null;
+ const dir=root+'operators/'+owner+'/requests';
+ return db.runTransaction(async tx=>{
+  const get=async k=>(await tx.get(db.doc(k))).data();
+  const query=async(c,k,v,n=1000)=>{const s=await tx.get(db.collection(c).where(k,'==',v).limit(n+1));need(s.size<=n);return s.docs.map(d=>d.data())};
+  const scoped={doc:k=>db.doc(k),collection:k=>db.collection(k),runTransaction:fn=>fn(tx)};
+  const profile=await get('users/'+uid),o=await get('users/'+target),m=await get('partner_access/'+target);
+  need(good(profile)&&good(o)&&o.partnerPanel===true&&good(m)&&good(await get(root+'operators/'+owner))&&good(await get(root+'bus_mappings/'+bus)));
+  need((await require('./agent-original.cjs').ownerContext(get,target,bus)).ownerId===owner);
+  if(admin)need(profile.role==='admin'&&!await get('partner_access/'+uid));
+  const b=await get('buses/'+bus);need(good(b)&&!require('./booking-domain.cjs').isFixtureBus(bus,b)&&(!b.ownerId||b.ownerId===owner));
+  const closed=b.manualBookingClosed===true;
+  if(a==='home')return {busId:bus,name:b.busName,from:b.from,to:b.to,closed,counter:e.COUNTER_SERVER_V1_ENABLED==='true'&&e.ORIGINAL_OWNER_COUNTER_ENABLED==='true'&&(e.OVERNIGHT_BOOKING_ENABLED!=='true'||e.ORIGINAL_APPROVED_COUNTER_ENABLED==='true')};
+  if(a==='bus'){
+   need(q.expected===closed&&typeof q.closed==='boolean'&&q.closed!==closed&&(!closed||b.ownerPauseBy===uid));
+   tx.update(db.doc('buses/'+bus),{manualBookingClosed:q.closed,ownerPauseBy:q.closed?uid:null});return {};
+  }
+  if(a==='assigned'){
+   const x=await get(root+'conductor_assignments/'+uid);
+   need(profile.role==='conductor'&&good(x)&&x.active===true&&x.busId===bus&&x.ownerId===owner&&x.uid===uid);
+   trip=chart.request({busId:bus,date:x.date,isReturnTrip:x.isReturnTrip});
+  }
+  if(a==='list'){
+   const rows=await query(dir,'kind',q.kind,200);
+   return {rows:rows.filter(r=>r.ownerId===owner&&r.busId===bus&&['pending','active'].includes(r.state)).map(({key,email,state,date,isReturnTrip})=>({key,email,state,date,isReturnTrip}))};
+  }
+  if(a==='add'){
+   need(typeof q.email==='string'&&q.email.length<=200&&/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(q.email)&&q.date>=today);
+   const email=q.email.toLowerCase(),key=require('node:crypto').randomUUID();
+   const rows=await query(dir,'kind',q.kind,200);
+   need(!rows.some(r=>r.email===email&&['pending','active'].includes(r.state)));
+   tx.create(db.doc(dir+'/'+key),{key,email,kind:q.kind,state:'pending',...trip,ownerId:owner,by:uid});return {};
+  }
+  if(a==='approve'||a==='remove'){
+   const path=dir+'/'+require('./agent-original.cjs').id(q.key),r=await get(path);
+   need(r&&r.key===q.key&&r.ownerId===owner&&r.busId===bus&&r.by===target&&['pending','active'].includes(r.state));
+   const conductor=r.kind==='conductor';need(conductor||r.kind==='agent');
+   const assignment=root+'conductor_assignments/';
+   if(a==='approve'){
+    need(r.state==='pending');
+    const acc=await auth.getUserByEmail(r.email),id=require('./agent-original.cjs').id(acc.uid);
+    need(!acc.disabled&&acc.email.toLowerCase()===r.email&&acc.providerData.some(p=>p.providerId==='password')&&!acc.phoneNumber&&id!==target&&id!==uid);
+    const u=await get('users/'+id),old=await get(assignment+id);
+    need(good(u)&&u.email===acc.email&&!u.partnerPanel&&!await get('partner_access/'+id)&&!await get('partner_agents/'+id));
+    need(!(await query('bookings','userId',id,1)).length);
+    need(!old?u.role==='customer':conductor&&u.role==='conductor'&&old.active===false&&old.ownerId===owner&&old.busId===bus);
+    const scope={uid:id,ownerId:owner,busId:bus,active:true,requestKey:q.key,approvedBy:uid};
+    if(conductor){
+     need(r.date>=today);
+     tx.update(db.doc('users/'+id),{role:'conductor'});
+     tx.set(db.doc(assignment+id),{...scope,date:r.date,isReturnTrip:r.isReturnTrip});
+    }else{
+     tx.create(db.doc('partner_access/'+id),{...scope,kind:'agent'});
+     tx.create(db.doc('partner_agents/'+id),{...scope,scopeBusId:bus});
+    }
+    tx.update(db.doc(path),{state:'active',uid:id,approvedBy:uid});return {};
+   }
+   if(r.state==='active'){
+    const paths=conductor?[assignment+r.uid]:['partner_access/'+r.uid,'partner_agents/'+r.uid];
+    for(const k of paths){const x=await get(k);need(x?.requestKey===r.key&&x.uid===r.uid&&x.busId===bus&&x.ownerId===owner&&x.active===true)}
+    for(const k of paths)tx.update(db.doc(k),{active:false,removedBy:uid});
+   }
+   tx.update(db.doc(path),{state:'removed',removedBy:uid});return {};
+  }
+  const {date,isReturnTrip}=trip,path='journeys/'+bus+'_'+date+(isReturnTrip?'_return':''),p=await get(path);
+  require('./inventory-mode.cjs').assertLegacyWritable(p);
+  need(!p||((p.busId==null||p.busId===bus)&&(p.scheduleDate==null||p.scheduleDate===date)&&(p.isReturnTrip==null||p.isReturnTrip===isReturnTrip)));
+  const status=p?.serviceStatus||'not_scheduled';
+  const minutes=require('./route_timing_review.js').parseTime(isReturnTrip?b.returnDepartureTime:b.departureTime);
+  const validTime=minutes!==null&&(isReturnTrip||b.departureMinutes==null||b.departureMinutes===minutes);
+  if(a==='schedule')return {status,enforced:e.TRIP_SCHEDULE_ENFORCED==='true'};
+  if(a==='publish'){
+   need(date>=today&&status===q.expected&&['scheduled','not_running'].includes(q.status)&&q.status!==status&&(!isReturnTrip||b.returnDepartureTime));
+   need(validTime&&tools.parseDate(date)&&!tools.bookingClosed(b,tools.parseDate(date),isReturnTrip)&&!p?.salesStarted);
+   for(const sub of ['/seats','/seat_status'])need(!(await tx.get(db.collection(path+sub).limit(1))).size);
+   need(!(await query('bookings','busId',bus)).some(v=>!v.journeyDateString||v.journeyDateString===date&&(v.isReturnTrip===true)===isReturnTrip));
+   tx.set(db.doc(path),{busId:bus,scheduleDate:date,isReturnTrip,serviceStatus:q.status,scheduleUpdatedBy:uid,scheduleUpdatedAt:tools.timestamp()},{merge:true});return {};
+  }
+  if(a==='bookings'){
+   const rows=(await query('bookings','busId',bus)).filter(v=>v.journeyDateString===date&&(v.isReturnTrip===true)===isReturnTrip&&(!v.ownerId||v.ownerId===owner)&&!require('./booking-domain.cjs').isFixtureBus(bus,v));
+   return {rows:rows.map(({bookingId,status,paymentStatus,selectedSeats})=>({bookingId,status,paymentStatus,selectedSeats}))};
+  }
+  const opts={enabled:()=>true};
+  if(a==='report'){
+   const {scope,totals,coverage}=await require('./original-accounting.cjs').service(scoped,opts).report(uid,trip);
+   need(scope==='owner');return {totals,coverage};
+  }
+  need(['chart','assigned'].includes(a));
+  const data=await chart.service(scoped,opts).chart(uid,trip);
+  need(data.scope===(a==='assigned'?'conductor':'partner'));
+  const final=validTime&&status==='scheduled'&&tools.bookingClosed({...b,manualBookingClosed:false},tools.parseDate(date),isReturnTrip)&&!data.reviewRequired&&!data.counts.held&&!data.counts.review;
+  return {...data,busType:b.busType||"",dueBookings:[],final};
+ });
+}
+function register(app,db,auth,middleware,tools){
+ app.post('/partner/panel',middleware,async(req,res)=>{
+  res.set('Cache-Control','no-store');
+  try{return res.json({success:true,...await panel(db,auth,req.firebaseUser,req.body,tools)})}
+  catch{return res.status(409).json({success:false})}
+ });
+}
+module.exports={panel,register,enabled};
