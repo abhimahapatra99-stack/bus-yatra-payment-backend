@@ -4,13 +4,21 @@ const chart=require('./original-chart.cjs'),root='partner_private/control/';
 const need=x=>{if(!x)throw Error('Access or data review required')};
 const good=x=>x&&!x.disabled&&!x.revoked&&!x.revokedAt&&x.active!==false&&!x.demoOnly;
 const enabled=(db,auth,e=process.env)=>configured(db,auth,e)&&e.BUSYATRA_OWNER_PANEL_ENABLED==='true';
-const fields={home:[],bus:['closed','expected'],schedule:['date','isReturnTrip'],publish:['date','isReturnTrip','expected','status'],chart:['date','isReturnTrip'],bookings:['date','isReturnTrip'],report:['date','isReturnTrip'],list:['kind'],add:['kind','email','date','isReturnTrip'],approve:['key'],remove:['key'],assigned:[],dutyTrips:['revision'],activate:['key','revision'],standby:['key','revision'],dutyChart:['date','isReturnTrip','revision']};
+const fields={fleetAccess:[],vehicle:[],vehicleSave:['revision','section','value'],routeReview:['revision','decision'],home:[],bus:['closed','expected'],schedule:['date','isReturnTrip'],publish:['date','isReturnTrip','expected','status'],chart:['date','isReturnTrip'],bookings:['date','isReturnTrip'],report:['date','isReturnTrip'],list:['kind'],add:['kind','email','date','isReturnTrip'],approve:['key'],remove:['key'],assigned:[],dutyTrips:['revision'],activate:['key','revision'],standby:['key','revision'],dutyChart:['date','isReturnTrip','revision']};
 async function panel(db,auth,user,q,tools,e=process.env){
  need(enabled(db,auth,e)&&user?.firebase?.sign_in_provider==='password'&&q&&Object.hasOwn(fields,q.action));
  const {action:a}=q,uid=require('./agent-original.cjs').id(user.uid),admin=uid===e.SHIVOM_ADMIN_UID,target=e.SHIVOM_OWNER_UID;
  need(Object.keys(q).sort().join()===['action',...fields[a]].sort().join());
- need(admin?['list','approve','remove'].includes(a):uid===target?!['approve','assigned','dutyChart','dutyTrips'].includes(a):['assigned','dutyChart','dutyTrips'].includes(a));
- if(['approve','remove','add','publish','bus','activate','standby'].includes(a)){
+ if(a==='fleetAccess'){
+  need(admin&&uid!==target);
+  return db.runTransaction(async tx=>{
+   const u=(await tx.get(db.doc('users/'+uid))).data();
+   need(good(u)&&u.role==='admin'&&!(await tx.get(db.doc('partner_access/'+uid))).exists);
+   return {superAdmin:true};
+  });
+ }
+ need(admin?['list','approve','remove','vehicle','routeReview'].includes(a):uid===target?!['routeReview','approve','assigned','dutyChart','dutyTrips'].includes(a):['assigned','dutyChart','dutyTrips'].includes(a));
+ if(['vehicleSave','routeReview','approve','remove','add','publish','bus','activate','standby'].includes(a)){
   const age=Date.now()/1000-user.auth_time;need(age>=0&&age<600);
  }
  if('kind' in q)need(['agent','conductor'].includes(q.kind));
@@ -54,6 +62,9 @@ async function panel(db,auth,user,q,tools,e=process.env){
   need((await require('./agent-original.cjs').ownerContext(get,target,bus)).ownerId===owner);
   if(admin)need(profile.role==='admin'&&!await get('partner_access/'+uid));
   const b=await get('buses/'+bus);need(good(b)&&!require('./booking-domain.cjs').isFixtureBus(bus,b)&&(!b.ownerId||b.ownerId===owner));
+  if(['vehicle','vehicleSave','routeReview'].includes(a)){
+   return require('./owner-vehicle.cjs').manage({db,tx,get,query,b,uid,admin,target,q,tools,today,e});
+  }
   const closed=b.manualBookingClosed===true;
   if(a==='home')return {busId:bus,name:b.busName,from:b.from,to:b.to,closed,counter:e.COUNTER_SERVER_V1_ENABLED==='true'&&e.ORIGINAL_OWNER_COUNTER_ENABLED==='true'&&(e.OVERNIGHT_BOOKING_ENABLED!=='true'||e.ORIGINAL_APPROVED_COUNTER_ENABLED==='true')};
   if(a==='bus'){
