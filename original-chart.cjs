@@ -5,8 +5,8 @@ const deny=()=>{throw Error('Chart unavailable or records require review');};
 const id=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,100}$/.test(x)?x:deny();
 const label=x=>typeof x==='string'?Array.from(x.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,' ')).slice(0,100).join(''):'';
 function request(q){if(!q||Array.isArray(q)||Object.keys(q).sort().join(',')!=='busId,date,isReturnTrip'||typeof q.isReturnTrip!=='boolean'||typeof q.date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(q.date))deny();const d=new Date(q.date+'T00:00:00Z');if(!Number.isFinite(+d)||d.toISOString().slice(0,10)!==q.date)deny();return {busId:id(q.busId),date:q.date,isReturnTrip:q.isReturnTrip};}
-function service(db,{rosterGrant=null,enabled=()=>false,superAdminUids=()=>[],now=()=>new Date()}={}){
- const get=async(tx,p)=>{const s=await tx.get(db.doc(p));return s.exists?s.data():null;};
+function service(db,{rosterGrant=null,transactionRead=null,enabled=()=>false,superAdminUids=()=>[],now=()=>new Date()}={}){
+ const get=async(tx,p)=>{if(rosterGrant&&transactionRead)return (await transactionRead(p))??null;const s=await tx.get(db.doc(p));return s.exists?s.data():null;};
  const list=async(tx,p,max,field,value)=>{const c=db.collection(p);const s=await tx.get((field?c.where(field,'==',value):c).limit(max+1));if(s.size>max)deny();return new Map(s.docs.map(d=>[id(d.id),d.data()]));};
  async function chart(uid,raw){if(!enabled())deny();id(uid);const q=request(raw),key=q.busId+'_'+q.date+(q.isReturnTrip?'_return':''),base='journeys/'+key;
  return db.runTransaction(async tx=>{
@@ -26,10 +26,14 @@ function service(db,{rosterGrant=null,enabled=()=>false,superAdminUids=()=>[],no
   return {scope,...q,busName:label(bus.busName||q.busId),from:label(q.isReturnTrip?bus.to:bus.from),to:label(q.isReturnTrip?bus.from:bus.to),generatedAt:now().toISOString(),counts,total:rows.length,rows,duePaise:dues.reduce((sum,x)=>sum+x.farePaise,0),dueBookings:scope==='conductor'?dues.map(x=>({bookingId:x.bookingId,seatIds:x.seatIds,amountPaise:x.farePaise})):[],reviewRequired:false,mode:'segment_cash_rehearsal'};
  }
  assertLegacyWritable(parent);
- const templates=await list(tx,'buses/'+q.busId+'/seats',150),canonical=await list(tx,base+'/seats',150),pub=await list(tx,base+'/seat_status',150);
+ // Independent queries share the same authorized transaction.
+ const [templates,canonical,pub,history]=await Promise.all([
+  list(tx,'buses/'+q.busId+'/seats',150),list(tx,base+'/seats',150),
+  list(tx,base+'/seat_status',150),list(tx,'bookings',1000,'busId',q.busId)
+ ]);
  if(!templates.size||[...canonical.keys(),...pub.keys()].some(s=>!templates.has(s)))deny();
  // Read bounded bus booking history too: an active booking without its seat evidence must not appear vacant.
- const history=await list(tx,'bookings',1000,'busId',q.busId);
+
  for(const [,b] of history)if(b.status!=='cancelled'&&(typeof b.journeyDateString!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(b.journeyDateString)))deny();
  const bookings=new Map([...history].filter(([,b])=>b.journeyDateString===q.date&&(b.isReturnTrip===true)===q.isReturnTrip));
  const active=new Map();for(const [bid,b] of bookings){if(b.status==='cancelled')continue;if(!['confirmed','pending'].includes(b.status)||b.bookingId!==bid||!Array.isArray(b.selectedSeats)||!b.selectedSeats.length||new Set(b.selectedSeats).size!==b.selectedSeats.length)deny();for(const s of b.selectedSeats){id(s);if(!templates.has(s)||active.has(s))deny();active.set(s,bid);}}

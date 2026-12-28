@@ -21,14 +21,36 @@ async function panel(db,auth,user,q,tools,e=process.env){
   // Only reuse snapshots inside this transaction attempt. Never cache across users or retries.
   const paths=[...new Set(['users/'+uid,'users/'+target,'partner_access/'+target,
    root+'operators/'+owner,root+'bus_mappings/'+bus,'buses/'+bus])];
+  const isDuty=a==='dutyChart'||a==='dutyTrips';
+  const operator=root+'operators/'+owner,lock=operator+'/duty/'+bus;
+  if(isDuty)paths.push(lock,root+'conductor_assignments/'+uid,'partner_access/'+uid,'partner_agents/'+uid);
   const refs=paths.map(k=>db.doc(k));
   const snapshots=typeof tx.getAll==='function'?await tx.getAll(...refs):await Promise.all(refs.map(ref=>tx.get(ref)));
   const initial=new Map(paths.map((k,i)=>[k,snapshots[i].data()]));
-  const get=async k=>initial.has(k)?initial.get(k):(await tx.get(db.doc(k))).data();
+  const get=async k=>{
+   if(!isDuty&&!initial.has(k))return (await tx.get(db.doc(k))).data();
+   if(!initial.has(k))initial.set(k,(await tx.get(db.doc(k))).data());
+   return initial.get(k);
+  };
+  const yesterday=new Date(Date.parse(today+'T00:00:00Z')-86400000).toISOString().slice(0,10);
   const query=async(c,k,v,n=1000)=>{const s=await tx.get(db.collection(c).where(k,'==',v).limit(n+1));need(s.size<=n);return s.docs.map(d=>d.data())};
   const scoped={doc:k=>db.doc(k),collection:k=>db.collection(k),runTransaction:fn=>fn(tx)};
   const profile=await get('users/'+uid),o=await get('users/'+target),m=await get('partner_access/'+target);
   need(good(profile)&&good(o)&&o.partnerPanel===true&&good(m)&&good(await get(root+'operators/'+owner))&&good(await get(root+'bus_mappings/'+bus)));
+  if(isDuty){
+   const state=initial.get(lock),vehicle=initial.get('buses/'+bus);
+   need(profile.role==='conductor'&&profile.conductorOn===true&&state?.current&&state.revision===q.revision);
+   const id=require('./agent-original.cjs').id;
+   const extra=[operator+'/policies/'+id(initial.get(operator).policyVersion),operator+'/requests/'+id(state.current)];
+   for(const date of [today,yesterday])for(const back of [false,true]){
+    if(date!==today&&vehicle?.[back?'returnArrivalNextDay':'arrivalNextDay']!==true)continue;
+    if(a==='dutyChart'&&(date!==q.date||back!==q.isReturnTrip))continue;
+    extra.push('journeys/'+bus+'_'+date+(back?'_return':''));
+   }
+   const more=extra.map(k=>db.doc(k));
+   const batch=typeof tx.getAll==='function'?await tx.getAll(...more):await Promise.all(more.map(ref=>tx.get(ref)));
+   extra.forEach((k,i)=>initial.set(k,batch[i].data()));
+  }
   need((await require('./agent-original.cjs').ownerContext(get,target,bus)).ownerId===owner);
   if(admin)need(profile.role==='admin'&&!await get('partner_access/'+uid));
   const b=await get('buses/'+bus);need(good(b)&&!require('./booking-domain.cjs').isFixtureBus(bus,b)&&(!b.ownerId||b.ownerId===owner));
@@ -44,7 +66,6 @@ async function panel(db,auth,user,q,tools,e=process.env){
   let grant=null;
   if(a==='dutyChart'||a==='dutyTrips'){
    grant=await duty.grant(profile,q.revision);
-   const yesterday=new Date(Date.parse(today+'T00:00:00Z')-86400000).toISOString().slice(0,10);
    if(a==='dutyTrips'){
     const trips=[];
     for(const date of [today,yesterday])for(const isReturnTrip of [false,true]){
@@ -128,7 +149,7 @@ async function panel(db,auth,user,q,tools,e=process.env){
    need(scope==='owner');return {totals,coverage};
   }
   need(['chart','assigned','dutyChart'].includes(a));
-  const data=await chart.service(scoped,opts).chart(uid,trip);
+  const data=await chart.service(scoped,grant?{...opts,transactionRead:get}:opts).chart(uid,trip);
   need(data.scope===(a==='chart'?'partner':'conductor'));
   const final=validTime&&status==='scheduled'&&tools.bookingClosed({...b,manualBookingClosed:false},tools.parseDate(date),isReturnTrip)&&!data.reviewRequired&&!data.counts.held&&!data.counts.review;
   return {...data,busType:b.busType||"",dueBookings:[],final};
