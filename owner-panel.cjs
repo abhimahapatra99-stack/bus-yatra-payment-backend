@@ -4,11 +4,12 @@ const chart=require('./original-chart.cjs'),root='partner_private/control/';
 const need=x=>{if(!x)throw Error('Access or data review required')};
 const good=x=>x&&!x.disabled&&!x.revoked&&!x.revokedAt&&x.active!==false&&!x.demoOnly;
 const enabled=(db,auth,e=process.env)=>configured(db,auth,e)&&e.BUSYATRA_OWNER_PANEL_ENABLED==='true';
-const fields={fleetList:[],fleetChart:['busId','date','isReturnTrip'],fleetAccess:[],vehicle:[],vehicleSave:['revision','section','value'],routeReview:['revision','decision'],home:[],bus:['closed','expected'],schedule:['date','isReturnTrip'],publish:['date','isReturnTrip','expected','status'],chart:['date','isReturnTrip'],bookings:['date','isReturnTrip'],report:['date','isReturnTrip'],list:['kind'],add:['kind','email','date','isReturnTrip'],approve:['key'],remove:['key'],assigned:[],dutyTrips:['revision'],activate:['key','revision'],standby:['key','revision'],dutyChart:['date','isReturnTrip','revision']};
+const fields={agentProfile:[],agentSummary:[],fleetList:[],fleetChart:['busId','date','isReturnTrip'],fleetAccess:[],vehicle:[],vehicleSave:['revision','section','value'],routeReview:['revision','decision'],home:[],bus:['closed','expected'],schedule:['date','isReturnTrip'],publish:['date','isReturnTrip','expected','status'],chart:['date','isReturnTrip'],bookings:['date','isReturnTrip'],report:['date','isReturnTrip'],list:['kind'],add:['kind','email','date','isReturnTrip'],approve:['key'],remove:['key'],assigned:[],dutyTrips:['revision'],activate:['key','revision'],standby:['key','revision'],dutyChart:['date','isReturnTrip','revision']};
 async function panel(db,auth,user,q,tools,e=process.env){
  need(enabled(db,auth,e)&&user?.firebase?.sign_in_provider==='password'&&q&&Object.hasOwn(fields,q.action));
  const {action:a}=q,uid=require('./agent-original.cjs').id(user.uid),admin=uid===e.SHIVOM_ADMIN_UID,target=e.SHIVOM_OWNER_UID;
  need(Object.keys(q).sort().join()===['action',...fields[a]].sort().join());
+ if(a==='agentProfile'||a==='agentSummary')return agentView(db,uid,a,e);
  if(['fleetAccess','fleetList','fleetChart'].includes(a)){
   need(admin&&uid!==target);
   return db.runTransaction(async tx=>{
@@ -233,4 +234,39 @@ async function readFleet(db,tx,uid,q){
    owner:linked?await person(o.ownerUid):'No active owner',staff};
  }));
  return {items};
+}
+
+// Self-service only. The caller never supplies a user, operator, rate or bus ID.
+async function agentView(db,uid,action,e){
+ const agent=require('./agent-original.cjs');
+ return db.runTransaction(async tx=>{
+  const cache=new Map();
+  const get=path=>{
+   if(!cache.has(path))cache.set(path,tx.get(db.doc(path)).then(d=>d.data()));
+   return cache.get(path);
+  };
+  const [u,m,a]=await Promise.all(['users/','partner_access/','partner_agents/'].map(k=>get(k+uid)));
+  need(good(u)&&u.role==='customer'&&!u.partnerPanel&&uid!==e.SHIVOM_ADMIN_UID&&uid!==e.SHIVOM_OWNER_UID);
+  if(action==='agentProfile'&&(!m||m.active!==true)&&(!a||a.active!==true))return {agent:false};
+  need(good(m)&&good(a)&&m.active===true&&a.active===true&&m.kind==='agent'&&m.uid===uid&&a.uid===uid);
+  const id=agent.id(a.scopeBusId),op=agent.id(a.ownerId),key=agent.id(a.requestKey);
+  need(a.busId===id&&m.busId===id&&m.ownerId===op&&m.requestKey===key);
+  const [rate,r,b]=await Promise.all([agent.context(get,uid,id),get(root+'operators/'+op+'/requests/'+key),get('buses/'+id)]);
+  need(rate.ownerId===op&&r?.state==='active'&&r.uid===uid&&r.key===key&&r.kind==='agent'&&r.busId===id&&r.ownerId===op&&r.approvedBy===e.SHIVOM_ADMIN_UID);
+  need(b&&!b.migrationDemoOnly&&!id.startsWith('migration_demo_'));
+  require('./commission.cjs').splitFare({...rate,farePaise:100,channel:'agent_counter'});
+  const info={agent:true,busId:id,name:chart.label(b.busName||b.name)||id,from:chart.label(b.from),to:chart.label(b.to),agentBps:rate.agentBps,
+   cashEnabled:e.COUNTER_SERVER_V1_ENABLED==='true'&&(e.OVERNIGHT_BOOKING_ENABLED!=='true'||e.ORIGINAL_APPROVED_COUNTER_ENABLED==='true')&&e.AGENT_SERVER_V1_ENABLED==='true'};
+  if(action==='agentProfile')return info;
+  // Reuse the validated ledger inside this same read-only transaction.
+  const scoped={doc:k=>db.doc(k),collection:k=>db.collection(k),runTransaction:fn=>fn(tx)};
+  const report=await require('./agent-read.cjs').reads(scoped,{enabled:()=>true,agentEnabled:()=>true}).report(uid,{});
+  const rows=await Promise.all(report.sales.map(async s=>{
+   const booking=await get('bookings/'+agent.id(s.bookingId));
+   need(booking?.busId===id&&booking.ownerId===op&&booking.agentUid===uid);
+   return {bookingId:s.bookingId,date:s.date,isReturnTrip:booking.isReturnTrip===true,seatIds:s.seatIds,status:s.status,farePaise:s.farePaise,commissionPaise:s.agentCommissionPaise};
+  }));
+  return {...info,rows:rows.sort((x,y)=>String(y.date).localeCompare(String(x.date))),
+   cashPaise:report.activeFarePaise,commissionPaise:report.provisionalCommissionPaise,reviewPaise:report.cashRefundReviewPaise};
+ });
 }
