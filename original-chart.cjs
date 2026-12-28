@@ -5,7 +5,7 @@ const deny=()=>{throw Error('Chart unavailable or records require review');};
 const id=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,100}$/.test(x)?x:deny();
 const label=x=>typeof x==='string'?Array.from(x.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,' ')).slice(0,100).join(''):'';
 function request(q){if(!q||Array.isArray(q)||Object.keys(q).sort().join(',')!=='busId,date,isReturnTrip'||typeof q.isReturnTrip!=='boolean'||typeof q.date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(q.date))deny();const d=new Date(q.date+'T00:00:00Z');if(!Number.isFinite(+d)||d.toISOString().slice(0,10)!==q.date)deny();return {busId:id(q.busId),date:q.date,isReturnTrip:q.isReturnTrip};}
-function service(db,{enabled=()=>false,superAdminUids=()=>[],now=()=>new Date()}={}){
+function service(db,{rosterGrant=null,enabled=()=>false,superAdminUids=()=>[],now=()=>new Date()}={}){
  const get=async(tx,p)=>{const s=await tx.get(db.doc(p));return s.exists?s.data():null;};
  const list=async(tx,p,max,field,value)=>{const c=db.collection(p);const s=await tx.get((field?c.where(field,'==',value):c).limit(max+1));if(s.size>max)deny();return new Map(s.docs.map(d=>[id(d.id),d.data()]));};
  async function chart(uid,raw){if(!enabled())deny();id(uid);const q=request(raw),key=q.busId+'_'+q.date+(q.isReturnTrip?'_return':''),base='journeys/'+key;
@@ -14,7 +14,9 @@ function service(db,{enabled=()=>false,superAdminUids=()=>[],now=()=>new Date()}
  if(!(u?.role==='admin'&&!m&&superAdminUids().includes(uid))){
  const map=await get(tx,'partner_private/control/bus_mappings/'+q.busId);if(map?.busId!==q.busId||map.active!==true)deny();const owner=await get(tx,'partner_private/control/operators/'+id(map.ownerId));if(owner?.ownerId!==map.ownerId||owner.active!==true)deny();const ownerUid=id(owner.ownerUid),ownerProfile=await get(tx,'users/'+ownerUid),ownerMembership=await get(tx,'partner_access/'+ownerUid);if(ownerProfile?.role!=='customer'||ownerMembership?.uid!==ownerUid||ownerMembership.kind!=='owner'||ownerMembership.ownerId!==map.ownerId||ownerMembership.active!==true)deny();
  if(u?.role==='customer'&&m?.uid===uid&&m.kind==='owner'&&m.active===true&&m.ownerId===map.ownerId&&owner.ownerUid===uid){scope='partner';}
- else if(u?.role==='conductor'&&!m){const a=await get(tx,'partner_private/control/conductor_assignments/'+uid);if(a?.uid!==uid||a.active!==true||a.demoOnly===true||a.ownerId!==map.ownerId||a.busId!==q.busId||a.date!==q.date||a.isReturnTrip!==q.isReturnTrip)deny();scope='conductor';}else deny();
+ else if(u?.role==='conductor'&&!m){const a=await get(tx,'partner_private/control/conductor_assignments/'+uid);if(a?.uid!==uid||a.active!==true||a.demoOnly===true||a.ownerId!==map.ownerId||a.busId!==q.busId||(a.mode==='roster'
+   ? (!rosterGrant||rosterGrant.uid!==uid||rosterGrant.key!==a.requestKey||rosterGrant.revision!==a.revision||a.removed||u.conductorOn!==true||u.conductorRevision!==a.revision)
+   : (a.date!==q.date||a.isReturnTrip!==q.isReturnTrip)))deny();scope='conductor';}else deny();
  }
  const bus=await get(tx,'buses/'+q.busId),parent=await get(tx,base);if(!bus)deny();
  if(parent?.inventoryMigrationState==='segment_rehearsal'){
