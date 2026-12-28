@@ -4,17 +4,18 @@ const chart=require('./original-chart.cjs'),root='partner_private/control/';
 const need=x=>{if(!x)throw Error('Access or data review required')};
 const good=x=>x&&!x.disabled&&!x.revoked&&!x.revokedAt&&x.active!==false&&!x.demoOnly;
 const enabled=(db,auth,e=process.env)=>configured(db,auth,e)&&e.BUSYATRA_OWNER_PANEL_ENABLED==='true';
-const fields={fleetAccess:[],vehicle:[],vehicleSave:['revision','section','value'],routeReview:['revision','decision'],home:[],bus:['closed','expected'],schedule:['date','isReturnTrip'],publish:['date','isReturnTrip','expected','status'],chart:['date','isReturnTrip'],bookings:['date','isReturnTrip'],report:['date','isReturnTrip'],list:['kind'],add:['kind','email','date','isReturnTrip'],approve:['key'],remove:['key'],assigned:[],dutyTrips:['revision'],activate:['key','revision'],standby:['key','revision'],dutyChart:['date','isReturnTrip','revision']};
+const fields={fleetList:[],fleetChart:['busId','date','isReturnTrip'],fleetAccess:[],vehicle:[],vehicleSave:['revision','section','value'],routeReview:['revision','decision'],home:[],bus:['closed','expected'],schedule:['date','isReturnTrip'],publish:['date','isReturnTrip','expected','status'],chart:['date','isReturnTrip'],bookings:['date','isReturnTrip'],report:['date','isReturnTrip'],list:['kind'],add:['kind','email','date','isReturnTrip'],approve:['key'],remove:['key'],assigned:[],dutyTrips:['revision'],activate:['key','revision'],standby:['key','revision'],dutyChart:['date','isReturnTrip','revision']};
 async function panel(db,auth,user,q,tools,e=process.env){
  need(enabled(db,auth,e)&&user?.firebase?.sign_in_provider==='password'&&q&&Object.hasOwn(fields,q.action));
  const {action:a}=q,uid=require('./agent-original.cjs').id(user.uid),admin=uid===e.SHIVOM_ADMIN_UID,target=e.SHIVOM_OWNER_UID;
  need(Object.keys(q).sort().join()===['action',...fields[a]].sort().join());
- if(a==='fleetAccess'){
+ if(['fleetAccess','fleetList','fleetChart'].includes(a)){
   need(admin&&uid!==target);
   return db.runTransaction(async tx=>{
    const u=(await tx.get(db.doc('users/'+uid))).data();
    need(good(u)&&u.role==='admin'&&!(await tx.get(db.doc('partner_access/'+uid))).exists);
-   return {superAdmin:true};
+   if(a==='fleetAccess')return {superAdmin:true,fleetViews121:true};
+   return readFleet(db,tx,uid,q);
   });
  }
  need(admin?['list','approve','remove','vehicle','routeReview'].includes(a):uid===target?!['routeReview','approve','assigned','dutyChart','dutyTrips'].includes(a):['assigned','dutyChart','dutyTrips'].includes(a));
@@ -174,3 +175,62 @@ function register(app,db,auth,middleware,tools){
  });
 }
 module.exports={panel,register,enabled};
+
+// Read-only Super Admin views. Use the same transaction as the fleetAccess check.
+async function readFleet(db,tx,uid,q){
+ const read=async path=>(await tx.get(db.doc(path))).data();
+ const valid=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,100}$/.test(x);
+ const text=chart.label;
+ if(q.action==='fleetChart'){
+  const trip=chart.request({busId:q.busId,date:q.date,isReturnTrip:q.isReturnTrip});
+  const busData=await read('buses/'+trip.busId);
+  need(busData&&(!trip.isReturnTrip||text(busData.returnDepartureTime).trim()));
+  const scoped={doc:k=>db.doc(k),collection:k=>db.collection(k),runTransaction:f=>f(tx)};
+  const data=await chart.service(scoped,{enabled:()=>true,superAdminUids:()=>[uid]}).chart(uid,trip);
+  need(data.scope==='super_admin'&&data.mode==='whole_trip_read_only');
+  return {generatedAt:data.generatedAt,counts:data.counts,rows:data.rows.map(r=>({
+   seatId:r.seatId,deck:r.deck,status:r.status,seatType:r.seatType
+  }))};
+ }
+ need(q.action==='fleetList');
+ const list=async(path,n)=>{
+  const snap=await tx.get(db.collection(path).limit(n+1));
+  need(snap.size<=n);return snap.docs.map(d=>({key:d.id,data:d.data()}));
+ };
+ const [fleet,links,ops,conductors,agents]=await Promise.all([
+  list('buses',100),list(root+'bus_mappings',200),list(root+'operators',200),
+  list(root+'conductor_assignments',400),list('partner_agents',400)
+ ]);
+ const byKey=rows=>new Map(rows.map(({key,data})=>[key,data]));
+ const mappings=byKey(links),operators=byKey(ops);
+ const names=new Map();
+ async function person(id){
+  if(!valid(id))return 'Unknown';
+  if(!names.has(id))names.set(id,read('users/'+id).then(u=>{
+   const name=text(u?.name||u?.displayName).trim(),email=text(u?.email).split('@')[0];
+   return name||(email?email.slice(0,3)+'•••':'ID …'+id.slice(-5));
+  }));
+  return names.get(id);
+ }
+ const items=await Promise.all(fleet.map(async({key:id,data:b})=>{
+  need(valid(id));
+  const m=mappings.get(id),o=operators.get(m?.ownerId);
+  const linked=m?.active===true&&m.busId===id&&valid(m.ownerId)&&o?.ownerId===m.ownerId&&o.active===true;
+  const staff=[];
+  if(linked){
+   for(const [role,records] of [['Conductor',conductors],['Agent',agents]]){
+    for(const {key,data:r} of records){
+     if(r.uid!==key||r.ownerId!==m.ownerId||r.busId!==id||r.removed||r.revoked||r.disabled||r.revokedAt||r.demoOnly)continue;
+     if(role==='Agent'&&r.scopeBusId&&r.scopeBusId!==id)continue;
+     const standby=role==='Conductor'&&r.mode==='roster'&&r.active===false;
+     if(!standby&&r.active!==true)continue;
+     staff.push({role,name:await person(key),state:standby?'Standby':'Assigned'});
+    }
+   }
+  }
+  return {id,name:text(b.busName||b.name)||id,plate:text(b.busNumber||b.registrationNumber||b.vehicleNumber),
+   from:text(b.from),to:text(b.to),hasReturn:!!text(b.returnDepartureTime).trim(),
+   owner:linked?await person(o.ownerUid):'No active owner',staff};
+ }));
+ return {items};
+}
