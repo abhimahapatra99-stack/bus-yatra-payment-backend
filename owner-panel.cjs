@@ -18,7 +18,13 @@ async function panel(db,auth,user,q,tools,e=process.env){
  let trip='date' in q?chart.request({busId:bus,date:q.date,isReturnTrip:q.isReturnTrip}):null;
  const dir=root+'operators/'+owner+'/requests';
  return db.runTransaction(async tx=>{
-  const get=async k=>(await tx.get(db.doc(k))).data();
+  // Only reuse snapshots inside this transaction attempt. Never cache across users or retries.
+  const paths=[...new Set(['users/'+uid,'users/'+target,'partner_access/'+target,
+   root+'operators/'+owner,root+'bus_mappings/'+bus,'buses/'+bus])];
+  const refs=paths.map(k=>db.doc(k));
+  const snapshots=typeof tx.getAll==='function'?await tx.getAll(...refs):await Promise.all(refs.map(ref=>tx.get(ref)));
+  const initial=new Map(paths.map((k,i)=>[k,snapshots[i].data()]));
+  const get=async k=>initial.has(k)?initial.get(k):(await tx.get(db.doc(k))).data();
   const query=async(c,k,v,n=1000)=>{const s=await tx.get(db.collection(c).where(k,'==',v).limit(n+1));need(s.size<=n);return s.docs.map(d=>d.data())};
   const scoped={doc:k=>db.doc(k),collection:k=>db.collection(k),runTransaction:fn=>fn(tx)};
   const profile=await get('users/'+uid),o=await get('users/'+target),m=await get('partner_access/'+target);
