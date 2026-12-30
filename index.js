@@ -582,7 +582,25 @@ function windowLabels(payload) {
    const {registration,conductorPhone}=dto(d.data());
    return {busName:name,busType,registration,conductorPhone,displaySeats};
  }
- return {edit,info,staging};
+ // Only for the authenticated paid-ticket response. Keep public QR data separate.
+ async function pdfInfo(b,layout){
+   if(staging())return info(b,layout);
+   if(db?.projectId!=='bus-yatra-3dc11'||auth?.app?.options?.projectId!==db.projectId||
+      !key(b.busId)||b.status!=='confirmed'||b.paymentStatus!=='paid')return {};
+   try {
+     const data=(await details(b.busId).get()).data();
+     const plate=typeof data?.registration==='string'?data.registration.toUpperCase().replace(/[ -]/g,''):'';
+     const phone=typeof data?.conductorPhone==='string'?data.conductorPhone.replace(/[ -]/g,'').replace(/^\+91/,''):'';
+     return {
+       registration:/^(?=.*[A-Z])(?=.*[0-9])[A-Z0-9]{6,15}$/.test(plate)?plate:'',
+       conductorPhone:/^[6-9]\d{9}$/.test(phone)?phone:'',
+     };
+   } catch (_) {
+     console.warn('Ticket contact lookup unavailable');
+     return {};
+   }
+ }
+ return {edit,info,pdfInfo,staging};
 })();
 if(byTicketTools.staging()){
  for(const action of ['read','save']){
@@ -671,7 +689,7 @@ app.post(["/ticket-package", "/staff/ticket-package"], requireFirebaseUser, asyn
         gender: String(b.gender || ""),
         ...storedContact(b),
         seats: seatIds,
-        ...await byTicketTools.info(b,seatLayout),
+        ...await byTicketTools.pdfInfo(b,seatLayout),
         total: Number(b.total) || 0,
         paymentMethod: String(b.paymentMethod || ""),
         status: "confirmed", paymentStatus: "paid",
