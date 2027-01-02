@@ -53,7 +53,8 @@ function service(db,{rosterGrant=null,transactionRead=null,enabled=()=>false,sup
  else if(!bid&&!occupied&&a==='blocked')status='blocked';
  else if(!bid&&!occupied&&a==='available'&&!c.femaleOnly&&!p.femaleOnly)status=t.blocked===true?'blocked':t.femaleOnly===true?'protected':'available';
  }else if(!c&&!p&&!bid)status=t.blocked===true?'blocked':t.femaleOnly===true?'protected':'available';
- counts[status]++;rows.push({seatId:s,deck:t.deck,row:t.row,position:t.position,seatType:t.seatType,status});}
+ counts[status]++;rows.push({seatId:s,deck:t.deck,row:t.row,position:t.position,seatType:t.seatType,status,
+   ...(rosterGrant&&scope==='conductor'&&status==='paid'?require('./boarding-lock.cjs').badge(bookings.get(bid),s):{})});}
  rows.sort((a,b)=>a.deck.localeCompare(b.deck)||a.row-b.row||a.position-b.position||a.seatId.localeCompare(b.seatId));
 
  return {scope,...q,busName:label(bus.busName),from:label(q.isReturnTrip?bus.to:bus.from),to:label(q.isReturnTrip?bus.from:bus.to),generatedAt:now().toISOString(),counts,total:rows.length,rows,duePaise:[...validDue.values()].reduce((sum,b)=>sum+b.total*100,0),dueBookings:scope==='conductor'?[...validDue.values()].map(b=>({bookingId:b.bookingId,seatIds:b.selectedSeats,amountPaise:b.total*100})):[],reviewRequired:counts.review>0,mode:'whole_trip_read_only'};

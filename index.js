@@ -5,6 +5,7 @@ const crypto = require("crypto");
 const c13Matches = require('./c13-seat.cjs');
 const fs = require("fs");
 const { validateDirection: validateRouteTimingDraft, previewBoarding: previewDraftBoarding } = require("./route_timing_review");
+const boardingLock133 = require("./boarding-lock.cjs");
 const { overnightBookingEnabled, validLocalServiceDate, resolveApprovedBoarding, boardingAtIsClosed } = require("./overnight_booking_core");
 const { evaluate: evaluateTimetableApproval, fingerprint: timetableFingerprint, approvalRecord, segmentConfiguration } = require("./timetable_approval_v2");
 
@@ -754,6 +755,7 @@ app.get("/release-status", (_req, res) => {
   return res.json({
     success: true,
     release: "by-combined-review-15m", seatHoldMinutes: 15,
+    passengerBoarding133:true,
     shivomPartnerRates: require("./own.cjs").configured(db,auth),
     ownerPanel111: require("./owner-panel.cjs").enabled(db,auth),
     shivomPartnerSetup: require("./own.cjs").enabled(db,auth),
@@ -2061,6 +2063,9 @@ app.post("/cancellation-quote", requireFirebaseUser, async (req, res) => {
     }
     const busSnap = await db.collection("buses").doc(busId).get();
     const bus = busSnap.exists ? busSnap.data() : {};
+    if (boardingLock133.closed(booking,bus)) {
+      return res.status(409).json({success:false,message:'Cancellation closed. Check boarding and departure status.'});
+    }
     if (!isAdmin && bookingClosedForPassenger(bus, date, booking.isReturnTrip === true, booking.boardingAt)) {
       return res.status(403).json({ success: false, message: "Cancellation is closed for this journey." });
     }
@@ -2117,6 +2122,7 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
       const busRef = db.collection("buses").doc(busId);
       const busSnap = await tx.get(busRef);
       const bus = busSnap.exists ? busSnap.data() : {};
+      if (boardingLock133.closed(booking,bus)) throw Error('Cancellation closed. Check boarding and departure status.');
       const yyyy = /^\d{4}-\d{2}-\d{2}$/.test(String(booking.journeyDateString || ""))
         ? booking.journeyDateString
         : new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
@@ -2154,11 +2160,12 @@ app.post("/cancel-booking", requireFirebaseUser, async (req, res) => {
       const { paymentId, paidAmountPaise, onlinePaid, departure,
         refundStatus, refundAmountPaise, refundPercentage } = quote;
 
-      // Preserve the app's existing rule: customers cannot cancel after departure; admin may override.
+      if (boardingLock133.closed(booking,bus)) throw Error('Cancellation closed. Check boarding and departure status.');
       if (!isAdmin && bookingClosedForPassenger(bus, date, booking.isReturnTrip === true, booking.boardingAt)) throw new Error("Cancellation is closed because the bus has departed or booking is manually closed.");
 
       const restoredPairs = await require('./pair-policy.cjs').context(db,tx,'journeys/'+journeyKey)
         .restore({...booking,selectedSeats:selected,protectedSeatIds:protectedIds},FieldValue.serverTimestamp());
+      if (boardingLock133.closed(booking,bus)) throw Error('Cancellation closed.');
       svc.restore(linked);
       for(const id of [...linked.seats.keys(),...linked.others])restoredPairs.set(id,true);
       tx.update(bookingRef, {
