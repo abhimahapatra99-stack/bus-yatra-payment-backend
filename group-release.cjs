@@ -110,8 +110,10 @@ function femalePairs(db,tx,o){
  const tpl=id=>read(db.doc('buses/'+o.busId+'/seats/'+id));
  const stage=()=>db.projectId==='bus-yatra-staging'&&process.env.BUSYATRA_HOLD_PROJECT_ID===db.projectId&&
    process.env.RAZORPAY_KEY_ID?.startsWith('rzp_test_');
+ // Existing paired holds and bookings may outlive the checkout switch.
+ const supported=()=>stage()||require('./fare-policy.cjs').environment(db);
  async function mates(a,b){
-   requireOK(stage()&&o.gender==='female'&&valid(a)&&valid(b)&&a!==b&&!o.selectedSeats.includes(b));
+   requireOK(supported()&&o.gender==='female'&&valid(a)&&valid(b)&&a!==b&&!o.selectedSeats.includes(b));
    const t=await tpl(a),u=await tpl(b);
    for(const [m,id,k] of [[t,a,b],[u,b,a]])requireOK(m?.seatId===id&&m.pairSeatId===k&&!m.blocked&&!m.femaleOnly&&
       (!m.status||String(m.status).toLowerCase()==='available'));
@@ -135,7 +137,7 @@ function femalePairs(db,tx,o){
  }
  async function claim(){
    const links=new Map();
-   if(!stage()||o.gender!=='female')return links;
+   if(!(stage()||(process.env.BUSYATRA_ONLINE_FARE_V2==='true'&&supported()))||o.gender!=='female')return links;
    for(const a of o.selectedSeats){
      const c=await read(priv(a));
      requireOK(!c?.byMate);
@@ -159,7 +161,7 @@ function femalePairs(db,tx,o){
  }
  async function inspect(confirmed=false){
    const seats=new Map(),others=new Set();
-   if(!stage())return {seats,others};
+   if(!supported())return {seats,others};
    for(const a of o.selectedSeats){
      const c=await read(priv(a));
      if(c?.byMate==null)continue;
