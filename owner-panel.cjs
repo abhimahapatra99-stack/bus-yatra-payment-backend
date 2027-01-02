@@ -127,13 +127,17 @@ async function panel(db,auth,user,q,tools,e=process.env){
     }else{
      tx.create(db.doc('partner_access/'+id),{...scope,kind:'agent'});
      tx.create(db.doc('partner_agents/'+id),{...scope,scopeBusId:bus});
+     // Display only. All operations still validate the private membership.
+     tx.update(db.doc('users/'+id),{agentMenu:true});
     }
     tx.update(db.doc(path),{state:'active',uid:id,approvedBy:uid});return {};
    }
    if(r.state==='active'){
     const paths=conductor?[assignment+r.uid]:['partner_access/'+r.uid,'partner_agents/'+r.uid];
     for(const k of paths){const x=await get(k);need(x?.requestKey===r.key&&x.uid===r.uid&&x.busId===bus&&x.ownerId===owner&&x.active===true)}
+    const agentUser=conductor?null:await get('users/'+r.uid);
     for(const k of paths)tx.update(db.doc(k),{active:false,removedBy:uid});
+    if(agentUser)tx.update(db.doc('users/'+r.uid),{agentMenu:false});
    }
    tx.update(db.doc(path),{state:'removed',removedBy:uid});return {};
   }
@@ -257,7 +261,11 @@ async function agentView(db,uid,action,e){
   require('./commission.cjs').splitFare({...rate,farePaise:100,channel:'agent_counter'});
   const info={agent:true,busId:id,name:chart.label(b.busName||b.name)||id,from:chart.label(b.from),to:chart.label(b.to),agentBps:rate.agentBps,
    cashEnabled:e.COUNTER_SERVER_V1_ENABLED==='true'&&(e.OVERNIGHT_BOOKING_ENABLED!=='true'||e.ORIGINAL_APPROVED_COUNTER_ENABLED==='true')&&e.AGENT_SERVER_V1_ENABLED==='true'};
-  if(action==='agentProfile')return info;
+  if(action==='agentProfile'){
+   // Backfill existing agents only after all approvals, scope and policy checks.
+   if(u.agentMenu!==true)tx.update(db.doc('users/'+uid),{agentMenu:true});
+   return info;
+  }
   // Reuse the validated ledger inside this same read-only transaction.
   const scoped={doc:k=>db.doc(k),collection:k=>db.collection(k),runTransaction:fn=>fn(tx)};
   const report=await require('./agent-read.cjs').reads(scoped,{enabled:()=>true,agentEnabled:()=>true}).report(uid,{});
